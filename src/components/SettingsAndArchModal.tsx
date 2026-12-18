@@ -15,11 +15,14 @@ import {
 import { ACCENT_COLORS, FLUTTER_ARCHITECTURE_DOCS } from '../data/catalog';
 import { AppSettings } from '../types/media';
 import { usePWAInstall } from '../hooks/usePWAInstall';
+import { PermissionState } from '../services/nativeAndroid';
 
 interface SettingsAndArchModalProps {
   open: boolean;
   initialSection?: 'settings' | 'apk' | 'architecture';
   settings: AppSettings;
+  mediaPermission: PermissionState;
+  onRequestMediaPermissions: () => void;
   onChangeSettings: (next: AppSettings) => void;
   onTestAudioDucking: () => void;
   onClose: () => void;
@@ -31,6 +34,8 @@ export const SettingsAndArchModal: React.FC<SettingsAndArchModalProps> = ({
   open,
   initialSection = 'settings',
   settings,
+  mediaPermission,
+  onRequestMediaPermissions,
   onChangeSettings,
   onTestAudioDucking,
   onClose,
@@ -157,7 +162,30 @@ export const SettingsAndArchModal: React.FC<SettingsAndArchModalProps> = ({
               </div>
 
               <div className="space-y-3">
-                <h3 className="text-sm font-semibold text-white">Segundo plano y Audio Focus</h3>
+                <h3 className="text-sm font-semibold text-white">Permisos, segundo plano y Audio Focus</h3>
+
+                <div className="p-4 rounded-xl bg-[#121212] border border-white/5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <p className="text-sm font-medium text-white flex items-center gap-2">
+                      <ShieldCheck className="w-4 h-4 text-[var(--sonora-accent)] shrink-0" />
+                      Permisos de almacenamiento, MP3 y video
+                    </p>
+                    <p className="text-xs text-zinc-400 mt-0.5">
+                      Permite guardar canciones y videos en tu teléfono (Documents/Sonora) para escucharlos en línea y sin conexión.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={onRequestMediaPermissions}
+                    className={`min-h-[40px] px-4 rounded-lg text-xs font-bold whitespace-nowrap shrink-0 transition-colors ${
+                      mediaPermission === 'granted'
+                        ? 'bg-[var(--sonora-accent)]/15 text-[var(--sonora-accent)] border border-[var(--sonora-accent)]/40'
+                        : 'bg-[var(--sonora-accent)] text-black hover:brightness-110'
+                    }`}
+                  >
+                    {mediaPermission === 'granted' ? 'Permisos activos' : 'Conceder permisos'}
+                  </button>
+                </div>
 
                 <div className="p-4 rounded-xl bg-[#121212] border border-white/5 flex items-center justify-between gap-4">
                   <div className="min-w-0">

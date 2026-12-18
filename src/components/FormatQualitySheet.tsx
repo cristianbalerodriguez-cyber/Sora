@@ -7,6 +7,7 @@ import {
   MultiSourceResult,
   VideoResolution,
 } from '../types/media';
+import { resolveYoutubeSmart } from '../services/clientMediaApi';
 
 export interface DownloadSheetTarget {
   mediaId?: string;
@@ -58,16 +59,7 @@ export const FormatQualitySheet: React.FC<FormatQualitySheetProps> = ({ item, on
     const isYoutubeWebUrl = /youtube\.com\/|youtu\.be\//i.test(item.url || '');
     if (item.youtubeId && (!item.url || isYoutubeWebUrl)) {
       setResolvingYt(true);
-      fetch('/api/resolve-youtube', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          videoId: item.youtubeId,
-          title: item.title,
-          artist: item.artist,
-        }),
-      })
-        .then((r) => r.json())
+      resolveYoutubeSmart(item.youtubeId, item.title, item.artist)
         .then((data) => {
           if (data.directYoutube && (data.audioUrl || data.videoUrl)) {
             setYtDirectAudio(data.audioUrl || null);

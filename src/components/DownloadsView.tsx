@@ -12,8 +12,11 @@ import {
   Music,
   Package,
   Upload,
+  ShieldCheck,
+  WifiOff,
 } from 'lucide-react';
 import { DownloadTask, MediaItem, VaultEntry } from '../types/media';
+import { PermissionState, isLocalWebviewWithoutBackend } from '../services/nativeAndroid';
 import { COVER_MIDNIGHT } from '../data/catalog';
 import { formatTime } from './MiniPlayer';
 
@@ -23,6 +26,8 @@ interface DownloadsViewProps {
   vaultItems: VaultEntry[];
   vaultBytes: number;
   storageBytes: number;
+  mediaPermission: PermissionState;
+  onRequestMediaPermissions: () => void;
   onPauseTask: (id: string) => void;
   onResumeTask: (id: string) => void;
   onRetryTask: (id: string) => void;
@@ -48,6 +53,8 @@ export const DownloadsView: React.FC<DownloadsViewProps> = ({
   vaultItems,
   vaultBytes,
   storageBytes,
+  mediaPermission,
+  onRequestMediaPermissions,
   onPauseTask,
   onResumeTask,
   onRetryTask,
@@ -61,6 +68,7 @@ export const DownloadsView: React.FC<DownloadsViewProps> = ({
 }) => {
   const activeTasks = tasks.filter((t) => t.status !== 'canceled');
   const hasCompleted = activeTasks.some((t) => t.status === 'completed');
+  const standaloneApk = isLocalWebviewWithoutBackend();
 
   return (
     <div className="space-y-8 pb-8">
@@ -86,6 +94,46 @@ export const DownloadsView: React.FC<DownloadsViewProps> = ({
           )}
         </div>
       </header>
+
+      {/* Media & MP3 Storage Permission Request Banner */}
+      {mediaPermission !== 'granted' ? (
+        <section className="rounded-2xl bg-[var(--sonora-accent)]/10 border border-[var(--sonora-accent)]/40 p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="flex items-start gap-3 min-w-0">
+            <div className="w-10 h-10 rounded-xl bg-[var(--sonora-accent)]/20 flex items-center justify-center text-[var(--sonora-accent)] shrink-0">
+              <ShieldCheck className="w-5 h-5" />
+            </div>
+            <div className="min-w-0">
+              <h2 className="text-sm font-bold text-white">
+                Permitir descargas de MP3, audio y video en tu teléfono
+              </h2>
+              <p className="text-xs text-zinc-300 mt-0.5 leading-relaxed">
+                {mediaPermission === 'denied'
+                  ? 'El permiso fue rechazado anteriormente. Tócalo para volver a solicitarlo o habilítalo en Ajustes → Apps → Sonora → Permisos.'
+                  : 'Concede permiso de almacenamiento multimedia para guardar canciones completas y videos en tu carpeta Documents/Sonora y escucharlos sin internet.'}
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onRequestMediaPermissions}
+            className="min-h-[44px] px-5 rounded-xl bg-[var(--sonora-accent)] hover:brightness-110 text-xs font-bold text-black flex items-center justify-center gap-2 transition-all whitespace-nowrap shrink-0"
+          >
+            <ShieldCheck className="w-4 h-4" />
+            <span>Conceder permiso</span>
+          </button>
+        </section>
+      ) : (
+        <section className="rounded-2xl bg-[#181818] border border-white/10 px-4 py-3 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 text-xs text-zinc-200 min-w-0">
+            <WifiOff className="w-4 h-4 text-[var(--sonora-accent)] shrink-0" />
+            <span className="truncate">
+              Permiso activo · {offlineTracks.length} {offlineTracks.length === 1 ? 'pista lista' : 'pistas listas'} para escuchar sin conexión
+              {standaloneApk ? ' (guardadas en Sonora y Documents/Sonora)' : ''}
+            </span>
+          </div>
+          <span className="text-[11px] font-semibold text-[var(--sonora-accent)] shrink-0">Activo</span>
+        </section>
+      )}
 
       {/* Special App Archive (.sonorapack & sonora_vault/vault_manifest.json) */}
       <section className="rounded-2xl bg-[#181818] border border-white/10 p-5 space-y-4">
@@ -361,9 +409,13 @@ export const DownloadsView: React.FC<DownloadsViewProps> = ({
                           : isPaused
                             ? 'En pausa'
                             : isDone
-                              ? 'Lista offline · Toca Guardar si no inició automáticamente'
+                              ? standaloneApk
+                                ? 'Guardada sin conexión en Sonora y Documents/Sonora'
+                                : 'Lista offline · Toca Guardar si no inició automáticamente'
                               : task.downloadedBytes === 0
-                                ? `Convirtiendo ${task.mode === 'video' ? 'Video MP4' : task.formatLabel} con FFmpeg...`
+                                ? standaloneApk
+                                  ? `Descargando ${task.mode === 'video' ? 'Video MP4' : task.formatLabel} directamente...`
+                                  : `Convirtiendo ${task.mode === 'video' ? 'Video MP4' : task.formatLabel} con FFmpeg...`
                                 : `${formatBytes(task.downloadedBytes)} / ${formatBytes(task.totalBytes)}`}
                       </span>
                       <span>

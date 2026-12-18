@@ -4,7 +4,22 @@
   "webDir": "dist",
   "server": {
     "androidScheme": "https",
-    "cleartext": true
+    "cleartext": true,
+    "allowNavigation": [
+      "*.youtube.com",
+      "*.youtu.be",
+      "*.googlevideo.com",
+      "*.ytimg.com",
+      "*.saavncdn.com",
+      "*.jiosaavn-api-privatecvc2.vercel.app",
+      "*.audius.co",
+      "*.apple.com",
+      "*.itunes.apple.com",
+      "*.archive.org",
+      "*.private.coffee",
+      "*.kavin.rocks",
+      "*.adminforge.de"
+    ]
   },
   "android": {
     "backgroundColor": "#121212",

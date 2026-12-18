@@ -4,6 +4,8 @@ import { MediaItem, MultiSourceResult } from '../types/media';
 import { COVER_SOLAR } from '../data/catalog';
 import { DownloadSheetTarget } from './FormatQualitySheet';
 import { formatTime } from './MiniPlayer';
+import { probeUrlSmart, searchMusicMultiSource } from '../services/clientMediaApi';
+import { isLocalWebviewWithoutBackend } from '../services/nativeAndroid';
 
 interface ProbeResult {
   url: string;
@@ -74,11 +76,8 @@ export const SearchAndUrlView: React.FC<SearchAndUrlViewProps> = ({
     setSearchingOnline(true);
     setHasSearchedOnline(true);
     try {
-      const resp = await fetch(
-        `/api/search-music?q=${encodeURIComponent(clean)}&source=${encodeURIComponent(source)}`
-      );
-      const data = await resp.json();
-      setOnlineResults(Array.isArray(data.results) ? data.results : []);
+      const results = await searchMusicMultiSource(clean, source);
+      setOnlineResults(results);
     } catch {
       setOnlineResults([]);
     } finally {
@@ -120,11 +119,16 @@ export const SearchAndUrlView: React.FC<SearchAndUrlViewProps> = ({
   });
 
   const convertResultToMediaItem = (item: MultiSourceResult): MediaItem => {
-    const proxiedAudio = item.audioStreamUrl
-      ? `/api/proxy?url=${encodeURIComponent(item.audioStreamUrl)}`
+    const directMode = isLocalWebviewWithoutBackend();
+    const playableAudio = item.audioStreamUrl
+      ? directMode
+        ? item.audioStreamUrl
+        : `/api/proxy?url=${encodeURIComponent(item.audioStreamUrl)}`
       : '';
-    const proxiedVideo = item.videoStreamUrl
-      ? `/api/proxy?url=${encodeURIComponent(item.videoStreamUrl)}`
+    const playableVideo = item.videoStreamUrl
+      ? directMode
+        ? item.videoStreamUrl
+        : `/api/proxy?url=${encodeURIComponent(item.videoStreamUrl)}`
       : undefined;
 
     return {
@@ -137,8 +141,8 @@ export const SearchAndUrlView: React.FC<SearchAndUrlViewProps> = ({
       genre: `${item.sourceApp} · ${item.versionLabel}`,
       coverUrl: item.coverUrl || COVER_SOLAR,
       accentColor: '#1DB954',
-      audioUrl: proxiedAudio,
-      videoUrl: proxiedVideo,
+      audioUrl: playableAudio,
+      videoUrl: playableVideo,
       youtubeId: item.youtubeId,
       sourceApp: item.sourceApp,
       versionLabel: item.versionLabel,
@@ -178,19 +182,12 @@ export const SearchAndUrlView: React.FC<SearchAndUrlViewProps> = ({
     setProbeResult(null);
 
     try {
-      const resp = await fetch('/api/probe', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url: raw }),
-      });
-      const data = await resp.json();
-      if (!resp.ok) {
-        setProbeError(data.error || 'No se pudo analizar el enlace.');
-      } else {
-        setProbeResult(data as ProbeResult);
-      }
-    } catch {
-      setProbeError('Error de red al verificar el enlace.');
+      const data = await probeUrlSmart(raw);
+      setProbeResult(data as ProbeResult);
+    } catch (err) {
+      setProbeError(
+        err instanceof Error && err.message ? err.message : 'No se pudo analizar el enlace.'
+      );
     } finally {
       setProbing(false);
     }
@@ -470,7 +467,9 @@ export const SearchAndUrlView: React.FC<SearchAndUrlViewProps> = ({
                     );
                     return;
                   }
-                  const proxied = `/api/proxy?url=${encodeURIComponent(probeResult.url)}`;
+                  const playableUrl = isLocalWebviewWithoutBackend()
+                    ? probeResult.url
+                    : `/api/proxy?url=${encodeURIComponent(probeResult.url)}`;
                   onAddExternalTrack(
                     {
                       id: `ext-${Date.now()}`,
@@ -482,8 +481,8 @@ export const SearchAndUrlView: React.FC<SearchAndUrlViewProps> = ({
                       genre: probeResult.isVideo ? 'Video' : 'Audio',
                       coverUrl: COVER_SOLAR,
                       accentColor: '#1DB954',
-                      audioUrl: proxied,
-                      videoUrl: probeResult.isVideo ? proxied : undefined,
+                      audioUrl: playableUrl,
+                      videoUrl: probeResult.isVideo ? playableUrl : undefined,
                       hasVideo: probeResult.isVideo,
                       isHls: probeResult.isHls,
                       format: probeResult.isHls ? 'HLS M3U8' : probeResult.isVideo ? 'MP4' : 'Audio HTTP',

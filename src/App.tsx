@@ -38,6 +38,14 @@ import {
   saveTracks,
 } from './services/db';
 import { sonoraDsp } from './services/audioEngine';
+import { isBackendAvailable, resolvePlayableUrl } from './services/clientMediaApi';
+import {
+  PermissionState,
+  checkMediaDownloadPermissions,
+  isLocalWebviewWithoutBackend,
+  requestMediaDownloadPermissions,
+  saveBlobToDeviceStorage,
+} from './services/nativeAndroid';
 import { COVER_MIDNIGHT } from './data/catalog';
 import { HomeView } from './components/HomeView';
 import { SearchAndUrlView } from './components/SearchAndUrlView';
@@ -90,6 +98,7 @@ export default function App() {
   const [storageBytes, setStorageBytes] = useState<number>(0);
   const [vaultItems, setVaultItems] = useState<VaultEntry[]>([]);
   const [vaultBytes, setVaultBytes] = useState<number>(0);
+  const [mediaPermission, setMediaPermission] = useState<PermissionState>('prompt');
 
   const [notifications, setNotifications] = useState<NotificationItem[]>([
     {
@@ -163,6 +172,7 @@ export default function App() {
   }, []);
 
   const fetchVault = useCallback(async () => {
+    if (isLocalWebviewWithoutBackend()) return;
     try {
       const resp = await fetch('/api/vault');
       if (!resp.ok) return;
@@ -213,7 +223,29 @@ export default function App() {
   useEffect(() => {
     refreshStorageStats();
     fetchVault();
+    checkMediaDownloadPermissions().then(setMediaPermission);
   }, [refreshStorageStats, fetchVault]);
+
+  const handleRequestMediaPermissions = useCallback(async () => {
+    const next = await requestMediaDownloadPermissions();
+    setMediaPermission(next);
+    setNotifications((prev) => [
+      {
+        id: `perm-${Date.now()}`,
+        title:
+          next === 'granted'
+            ? 'Permisos multimedia concedidos'
+            : 'Permiso pendiente en Android',
+        detail:
+          next === 'granted'
+            ? 'Ya puedes descargar MP3, audio y videos para escucharlos sin conexión en Sonora y Documents/Sonora.'
+            : 'Si Android no mostró el aviso, habilita Almacenamiento/Multimedia en Ajustes → Aplicaciones → Sonora → Permisos.',
+        timestamp: Date.now(),
+        read: false,
+      },
+      ...prev,
+    ]);
+  }, []);
 
   // Rehydrate offline IndexedDB blob URLs on boot
   useEffect(() => {
@@ -481,10 +513,11 @@ export default function App() {
 
     if (!activeEl) return;
 
-    const src = useRealVideoEl
+    const rawSrc = useRealVideoEl
       ? currentTrack.videoUrl!
       : currentTrack.audioUrl || currentTrack.videoUrl || '';
 
+    const src = resolvePlayableUrl(rawSrc);
     if (!src) return;
 
     const needsLoad = activeEl.getAttribute('data-sonora-src') !== src;
@@ -691,34 +724,49 @@ export default function App() {
       );
 
       try {
-        // Strip /api/proxy wrapper if present so ffmpeg fetches clean upstream URL
+        // Strip /api/proxy wrapper if present so backend or standalone APK fetches clean upstream URL
         let rawSource = task.sourceUrl;
         if (rawSource.startsWith('/api/proxy?url=')) {
           rawSource = decodeURIComponent(rawSource.replace('/api/proxy?url=', ''));
         }
 
-        const params = new URLSearchParams({
-          mediaId: task.mediaId,
-          url: rawSource,
-          mode: task.mode,
-          format: task.formatLabel,
-          bitrate: task.qualityLabel,
-          resolution: task.qualityLabel,
-          title: task.title,
-          artist: task.artist,
-          album: task.artist,
-          sourceApp: 'Sonora',
-          cover:
-            task.coverUrl.startsWith('/src/assets/images/') || task.coverUrl.startsWith('http')
-              ? task.coverUrl
-              : '',
-          filename: task.filename,
-          saveToVault: task.id.includes('novault') ? '0' : '1',
-        });
+        // Request Android storage/multimedia permissions on first download
+        if (mediaPermission !== 'granted' && task.saveToDevice) {
+          const perm = await requestMediaDownloadPermissions();
+          setMediaPermission(perm);
+        }
 
-        const resp = await fetch(`/api/transcode-download?${params.toString()}`, {
-          signal: controller.signal,
-        });
+        const useBackend = await isBackendAvailable();
+        let resp: Response;
+
+        if (useBackend) {
+          const params = new URLSearchParams({
+            mediaId: task.mediaId,
+            url: rawSource,
+            mode: task.mode,
+            format: task.formatLabel,
+            bitrate: task.qualityLabel,
+            resolution: task.qualityLabel,
+            title: task.title,
+            artist: task.artist,
+            album: task.artist,
+            sourceApp: 'Sonora',
+            cover:
+              task.coverUrl.startsWith('/src/assets/images/') || task.coverUrl.startsWith('http')
+                ? task.coverUrl
+                : '',
+            filename: task.filename,
+            saveToVault: task.id.includes('novault') ? '0' : '1',
+          });
+
+          resp = await fetch(`/api/transcode-download?${params.toString()}`, {
+            signal: controller.signal,
+          });
+        } else {
+          // Direct client-side download inside standalone Android APK (works online and saves fully offline!)
+          resp = await fetch(rawSource, { signal: controller.signal });
+        }
+
         if (!resp.ok) {
           let errMsg = `HTTP ${resp.status}`;
           try {
@@ -767,7 +815,7 @@ export default function App() {
           received = buf.byteLength;
         }
 
-        const vaultFileHeader = resp.headers.get('x-sonora-vault-file') || '';
+        const vaultFileHeader = useBackend ? resp.headers.get('x-sonora-vault-file') || '' : '';
         const mime =
           resp.headers.get('content-type') ||
           (task.mode === 'video' ? 'video/mp4' : task.formatLabel === 'M4A' ? 'audio/mp4' : 'audio/mpeg');
@@ -843,23 +891,29 @@ export default function App() {
         refreshStorageStats();
         fetchVault();
 
+        let savedDevicePath: string | null = null;
         if (task.saveToDevice) {
-          const a = document.createElement('a');
-          a.href = vaultFileHeader
-            ? `/api/vault/file/${encodeURIComponent(vaultFileHeader)}?download=1`
-            : objectUrl;
-          a.download = task.filename;
-          a.rel = 'noopener';
-          document.body.appendChild(a);
-          a.click();
-          a.remove();
+          savedDevicePath = await saveBlobToDeviceStorage(blob, task.filename, task.mode);
+          if (!savedDevicePath) {
+            const a = document.createElement('a');
+            a.href = vaultFileHeader
+              ? `/api/vault/file/${encodeURIComponent(vaultFileHeader)}?download=1`
+              : objectUrl;
+            a.download = task.filename;
+            a.rel = 'noopener';
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+          }
         }
 
         setNotifications((prev) => [
           {
             id: `dl-${Date.now()}`,
             title: 'Descarga completada',
-            detail: `${task.title} (${task.formatLabel} · ${task.qualityLabel}) lista sin conexión.`,
+            detail: savedDevicePath
+              ? `${task.title} guardada sin conexión en Sonora y en ${savedDevicePath}.`
+              : `${task.title} (${task.formatLabel} · ${task.qualityLabel}) lista sin conexión.`,
             timestamp: Date.now(),
             read: false,
           },
@@ -882,7 +936,7 @@ export default function App() {
         abortControllersRef.current.delete(task.id);
       }
     },
-    [refreshStorageStats]
+    [refreshStorageStats, fetchVault, mediaPermission]
   );
 
   const handleConfirmDownload = useCallback(
@@ -1150,6 +1204,8 @@ export default function App() {
               vaultItems={vaultItems}
               vaultBytes={vaultBytes}
               storageBytes={storageBytes}
+              mediaPermission={mediaPermission}
+              onRequestMediaPermissions={handleRequestMediaPermissions}
               onPauseTask={handlePauseTask}
               onResumeTask={handleResumeTask}
               onRetryTask={handleResumeTask}
@@ -1315,6 +1371,8 @@ export default function App() {
         open={settingsOpen}
         initialSection={settingsInitialSection}
         settings={appSettings}
+        mediaPermission={mediaPermission}
+        onRequestMediaPermissions={handleRequestMediaPermissions}
         onChangeSettings={setAppSettings}
         onTestAudioDucking={handleTestAudioDucking}
         onClose={() => setSettingsOpen(false)}

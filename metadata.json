@@ -1,0 +1,6 @@
+{
+  "name": "Sonora",
+  "description": "Reproductor multimedia todo-en-uno de audio y video con ecualizador avanzado de 10 bandas, descargas offline y arquitectura móvil.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

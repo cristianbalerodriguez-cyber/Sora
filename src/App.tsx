@@ -1,0 +1,1281 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import Hls from 'hls.js';
+import {
+  Code2,
+  Download,
+  Home,
+  Library,
+  Search,
+  Sliders,
+  Disc3,
+} from 'lucide-react';
+import {
+  AppSettings,
+  DownloadChoice,
+  DownloadTask,
+  EqualizerSettings,
+  MediaItem,
+  NotificationItem,
+  Playlist,
+  RepeatMode,
+  TabId,
+  VaultEntry,
+} from './types/media';
+import {
+  deleteMediaBlob,
+  getMediaBlobUrl,
+  getStoredMediaSizeBytes,
+  loadAppSettings,
+  loadDownloadTasks,
+  loadEqualizerSettings,
+  loadPlaylists,
+  loadTracks,
+  saveAppSettings,
+  saveDownloadTasks,
+  saveEqualizerSettings,
+  saveMediaBlob,
+  savePlaylists,
+  saveTracks,
+} from './services/db';
+import { sonoraDsp } from './services/audioEngine';
+import { COVER_MIDNIGHT } from './data/catalog';
+import { HomeView } from './components/HomeView';
+import { SearchAndUrlView } from './components/SearchAndUrlView';
+import { LibraryView } from './components/LibraryView';
+import { DownloadsView } from './components/DownloadsView';
+import { MiniPlayer } from './components/MiniPlayer';
+import { FullPlayerModal } from './components/FullPlayerModal';
+import { EqualizerModal } from './components/EqualizerModal';
+import { DownloadSheetTarget, FormatQualitySheet } from './components/FormatQualitySheet';
+import { MetadataEditorModal } from './components/MetadataEditorModal';
+import { SettingsAndArchModal } from './components/SettingsAndArchModal';
+import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
+
+interface YTPlayerInstance {
+  loadVideoById: (id: string) => void;
+  playVideo: () => void;
+  pauseVideo: () => void;
+  seekTo: (seconds: number, allowSeekAhead: boolean) => void;
+  getCurrentTime: () => number;
+  getDuration: () => number;
+  destroy: () => void;
+}
+
+declare global {
+  interface Window {
+    YT?: {
+      Player: new (
+        el: HTMLElement,
+        opts: {
+          videoId: string;
+          playerVars?: Record<string, string | number>;
+          events?: {
+            onReady?: (e: { target: YTPlayerInstance }) => void;
+            onStateChange?: (e: { data: number }) => void;
+          };
+        }
+      ) => YTPlayerInstance;
+    };
+    onYouTubeIframeAPIReady?: () => void;
+  }
+}
+
+export default function App() {
+  const [activeTab, setActiveTab] = useState<TabId>('home');
+  const [tracks, setTracks] = useState<MediaItem[]>(() => loadTracks());
+  const [playlists, setPlaylists] = useState<Playlist[]>(() => loadPlaylists());
+  const [eqSettings, setEqSettings] = useState<EqualizerSettings>(() => loadEqualizerSettings());
+  const [appSettings, setAppSettings] = useState<AppSettings>(() => loadAppSettings());
+  const [downloadTasks, setDownloadTasks] = useState<DownloadTask[]>(() => loadDownloadTasks());
+  const [storageBytes, setStorageBytes] = useState<number>(0);
+  const [vaultItems, setVaultItems] = useState<VaultEntry[]>([]);
+  const [vaultBytes, setVaultBytes] = useState<number>(0);
+
+  const [notifications, setNotifications] = useState<NotificationItem[]>([
+    {
+      id: 'n-1',
+      title: 'Motor multimedia listo',
+      detail: 'Búsqueda multi-app, reproductor Audio/Video, ecualizador DSP y FFmpeg activos.',
+      timestamp: Date.now() - 600000,
+      read: false,
+    },
+  ]);
+
+  const [queue, setQueue] = useState<MediaItem[]>(() => loadTracks());
+  const [currentTrackId, setCurrentTrackId] = useState<string>(() => loadTracks()[0]?.id || '');
+  const [playerMode, setPlayerMode] = useState<'audio' | 'video'>('audio');
+  const [isPlaying, setIsPlaying] = useState<boolean>(false);
+  const [currentTime, setCurrentTime] = useState<number>(0);
+  const [duration, setDuration] = useState<number>(0);
+  const [shuffle, setShuffle] = useState<boolean>(false);
+  const [repeat, setRepeat] = useState<RepeatMode>('off');
+
+  const [fullPlayerOpen, setFullPlayerOpen] = useState(false);
+  const [eqOpen, setEqOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsInitialSection, setSettingsInitialSection] = useState<'settings' | 'apk' | 'architecture'>('settings');
+  const [downloadTarget, setDownloadTarget] = useState<DownloadSheetTarget | null>(null);
+  const [editingTrack, setEditingTrack] = useState<MediaItem | null>(null);
+
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const ytContainerRef = useRef<HTMLDivElement | null>(null);
+  const ytPlayerRef = useRef<YTPlayerInstance | null>(null);
+  const ytLoadedIdRef = useRef<string | null>(null);
+  const hlsRef = useRef<Hls | null>(null);
+  const abortControllersRef = useRef<Map<string, AbortController>>(new Map());
+  const blobUrlCacheRef = useRef<Map<string, string>>(new Map());
+
+  const currentTrack = useMemo(
+    () => tracks.find((t) => t.id === currentTrackId) || tracks[0] || null,
+    [tracks, currentTrackId]
+  );
+
+  const isYoutubePlayback = Boolean(currentTrack?.youtubeId && !currentTrack.audioUrl);
+
+  useEffect(() => {
+    document.documentElement.style.setProperty('--sonora-accent', appSettings.accentColor);
+    saveAppSettings(appSettings);
+  }, [appSettings]);
+
+  useEffect(() => {
+    saveTracks(tracks);
+  }, [tracks]);
+
+  useEffect(() => {
+    savePlaylists(playlists);
+  }, [playlists]);
+
+  useEffect(() => {
+    saveEqualizerSettings(eqSettings);
+    sonoraDsp.applySettings(eqSettings);
+  }, [eqSettings]);
+
+  useEffect(() => {
+    saveDownloadTasks(downloadTasks);
+  }, [downloadTasks]);
+
+  const refreshStorageStats = useCallback(() => {
+    getStoredMediaSizeBytes().then(setStorageBytes);
+  }, []);
+
+  const fetchVault = useCallback(async () => {
+    try {
+      const resp = await fetch('/api/vault');
+      if (!resp.ok) return;
+      const data = (await resp.json()) as { items?: VaultEntry[]; totalBytes?: number };
+      const items = Array.isArray(data.items) ? data.items : [];
+      setVaultItems(items);
+      setVaultBytes(data.totalBytes || 0);
+
+      if (items.length > 0) {
+        setTracks((prev) => {
+          const byId = new Map(prev.map((t) => [t.id, t]));
+          for (const v of items) {
+            const fileUrl = `/api/vault/file/${encodeURIComponent(v.filename)}`;
+            const existing = byId.get(v.id);
+            byId.set(v.id, {
+              id: v.id,
+              title: v.title,
+              artist: v.artist,
+              album: v.album || 'Archivo Especial Sonora',
+              year: existing?.year || new Date().getFullYear(),
+              duration: v.duration || existing?.duration || 0,
+              genre: existing?.genre || (v.hasVideo ? 'Video Bóveda' : 'Audio Bóveda'),
+              coverUrl: v.coverUrl || existing?.coverUrl || COVER_MIDNIGHT,
+              accentColor: existing?.accentColor || '#1DB954',
+              audioUrl: fileUrl,
+              videoUrl: v.hasVideo ? fileUrl : existing?.videoUrl,
+              hasVideo: v.hasVideo,
+              format: `${v.format} ${v.quality}`,
+              bitrate: v.hasVideo ? undefined : v.quality,
+              resolution: v.hasVideo ? v.quality : undefined,
+              sizeBytes: v.sizeBytes,
+              sourceApp: v.sourceApp,
+              isFullTrack: v.isFullTrack,
+              isDownloaded: true,
+              isFavorite: existing?.isFavorite,
+              addedAt: v.addedAt,
+              lastPlayedAt: existing?.lastPlayedAt,
+            });
+          }
+          return Array.from(byId.values()).sort((a, b) => b.addedAt - a.addedAt);
+        });
+      }
+    } catch {
+      // Ignore network errors on offline boot
+    }
+  }, []);
+
+  useEffect(() => {
+    refreshStorageStats();
+    fetchVault();
+  }, [refreshStorageStats, fetchVault]);
+
+  // Rehydrate offline IndexedDB blob URLs on boot
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      const hydrated = await Promise.all(
+        tracks.map(async (t) => {
+          const cachedAudio = await getMediaBlobUrl(t.id, 'audio');
+          const cachedVideo = await getMediaBlobUrl(t.id, 'video');
+          if (!cachedAudio && !cachedVideo) return t;
+          if (cachedAudio) blobUrlCacheRef.current.set(`${t.id}:audio`, cachedAudio);
+          if (cachedVideo) blobUrlCacheRef.current.set(`${t.id}:video`, cachedVideo);
+          return {
+            ...t,
+            audioUrl: cachedAudio || t.audioUrl,
+            videoUrl: cachedVideo || t.videoUrl,
+            isDownloaded: true,
+          };
+        })
+      );
+      if (active) {
+        setTracks(hydrated);
+        setQueue(hydrated);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const getActiveMediaElement = useCallback((): HTMLMediaElement | null => {
+    if (isYoutubePlayback) return null;
+    if (playerMode === 'video' && currentTrack?.videoUrl && videoRef.current) {
+      return videoRef.current;
+    }
+    return audioRef.current;
+  }, [isYoutubePlayback, playerMode, currentTrack]);
+
+  // Wake Lock when watching video
+  useEffect(() => {
+    let sentinel: WakeLockSentinel | null = null;
+    if (
+      isPlaying &&
+      playerMode === 'video' &&
+      fullPlayerOpen &&
+      appSettings.keepScreenAwakeVideo &&
+      'wakeLock' in navigator
+    ) {
+      navigator.wakeLock
+        .request('screen')
+        .then((s) => {
+          sentinel = s;
+        })
+        .catch(() => {});
+    }
+    return () => {
+      sentinel?.release().catch(() => {});
+    };
+  }, [isPlaying, playerMode, fullPlayerOpen, appSettings.keepScreenAwakeVideo]);
+
+  const handleNext = useCallback(() => {
+    if (queue.length === 0 || !currentTrack) return;
+    if (repeat === 'one') {
+      if (isYoutubePlayback && ytPlayerRef.current) {
+        ytPlayerRef.current.seekTo(0, true);
+        ytPlayerRef.current.playVideo();
+      } else {
+        const el = getActiveMediaElement();
+        if (el) {
+          el.currentTime = 0;
+          el.play().catch(() => {});
+        }
+      }
+      return;
+    }
+    let nextTrack: MediaItem | undefined;
+    if (shuffle && queue.length > 1) {
+      const candidates = queue.filter((t) => t.id !== currentTrack.id);
+      nextTrack = candidates[Math.floor(Math.random() * candidates.length)];
+    } else {
+      const idx = queue.findIndex((t) => t.id === currentTrack.id);
+      const nextIdx = idx + 1;
+      if (nextIdx < queue.length) {
+        nextTrack = queue[nextIdx];
+      } else if (repeat === 'all') {
+        nextTrack = queue[0];
+      }
+    }
+    if (nextTrack) {
+      setCurrentTrackId(nextTrack.id);
+      setIsPlaying(true);
+      setCurrentTime(0);
+    } else {
+      setIsPlaying(false);
+    }
+  }, [queue, currentTrack, repeat, shuffle, isYoutubePlayback, getActiveMediaElement]);
+
+  const handlePrev = useCallback(() => {
+    if (queue.length === 0 || !currentTrack) return;
+    if (currentTime > 3) {
+      if (isYoutubePlayback && ytPlayerRef.current) {
+        ytPlayerRef.current.seekTo(0, true);
+      } else {
+        const el = getActiveMediaElement();
+        if (el) el.currentTime = 0;
+      }
+      setCurrentTime(0);
+      return;
+    }
+    const idx = queue.findIndex((t) => t.id === currentTrack.id);
+    const prevIdx = idx <= 0 ? queue.length - 1 : idx - 1;
+    setCurrentTrackId(queue[prevIdx].id);
+    setIsPlaying(true);
+    setCurrentTime(0);
+  }, [queue, currentTrack, currentTime, isYoutubePlayback, getActiveMediaElement]);
+
+  const handleTogglePlay = useCallback(() => {
+    sonoraDsp.resume();
+    setIsPlaying((prev) => !prev);
+  }, []);
+
+  const handleSeek = useCallback(
+    (seconds: number) => {
+      if (isYoutubePlayback && ytPlayerRef.current) {
+        ytPlayerRef.current.seekTo(seconds, true);
+        setCurrentTime(seconds);
+        return;
+      }
+      const el = getActiveMediaElement();
+      if (el) {
+        el.currentTime = seconds;
+        setCurrentTime(seconds);
+      }
+    },
+    [isYoutubePlayback, getActiveMediaElement]
+  );
+
+  // YouTube IFrame Player API controller
+  useEffect(() => {
+    if (!isYoutubePlayback || !currentTrack?.youtubeId) {
+      if (ytPlayerRef.current) {
+        try {
+          ytPlayerRef.current.pauseVideo();
+        } catch {
+          // Ignore
+        }
+      }
+      return;
+    }
+
+    const ytId = currentTrack.youtubeId;
+    const initOrLoadPlayer = () => {
+      if (!window.YT?.Player || !ytContainerRef.current) return;
+
+      if (!ytPlayerRef.current) {
+        ytLoadedIdRef.current = ytId;
+        ytPlayerRef.current = new window.YT.Player(ytContainerRef.current, {
+          videoId: ytId,
+          playerVars: {
+            autoplay: isPlaying ? 1 : 0,
+            controls: 1,
+            modestbranding: 1,
+            rel: 0,
+            playsinline: 1,
+          },
+          events: {
+            onReady: (ev) => {
+              if (isPlaying) ev.target.playVideo();
+              const dur = ev.target.getDuration();
+              if (dur > 0) setDuration(dur);
+            },
+            onStateChange: (ev) => {
+              // 0 = ended, 1 = playing, 2 = paused
+              if (ev.data === 1) setIsPlaying(true);
+              if (ev.data === 2) setIsPlaying(false);
+              if (ev.data === 0) handleNext();
+            },
+          },
+        });
+      } else {
+        if (ytLoadedIdRef.current !== ytId) {
+          ytLoadedIdRef.current = ytId;
+          ytPlayerRef.current.loadVideoById(ytId);
+        }
+        if (isPlaying) {
+          ytPlayerRef.current.playVideo();
+        } else {
+          ytPlayerRef.current.pauseVideo();
+        }
+      }
+    };
+
+    if (window.YT?.Player) {
+      initOrLoadPlayer();
+    } else {
+      window.onYouTubeIframeAPIReady = initOrLoadPlayer;
+      if (!document.getElementById('sonora-yt-api')) {
+        const script = document.createElement('script');
+        script.id = 'sonora-yt-api';
+        script.src = 'https://www.youtube.com/iframe_api';
+        document.body.appendChild(script);
+      }
+    }
+  }, [isYoutubePlayback, currentTrack?.youtubeId, isPlaying, handleNext]);
+
+  // Poll YouTube time & duration when active
+  useEffect(() => {
+    if (!isYoutubePlayback) return;
+    const timer = setInterval(() => {
+      const player = ytPlayerRef.current;
+      if (!player || typeof player.getCurrentTime !== 'function') return;
+      const t = player.getCurrentTime();
+      const d = player.getDuration();
+      if (Number.isFinite(t)) setCurrentTime(t);
+      if (Number.isFinite(d) && d > 0) setDuration(d);
+    }, 500);
+    return () => clearInterval(timer);
+  }, [isYoutubePlayback]);
+
+  // Load standard HTML5 Audio / Video source + HLS.js
+  useEffect(() => {
+    const audioEl = audioRef.current;
+    const videoEl = videoRef.current;
+
+    if (isYoutubePlayback) {
+      audioEl?.pause();
+      videoEl?.pause();
+      return;
+    }
+
+    if (!currentTrack) return;
+
+    const useRealVideoEl = Boolean(playerMode === 'video' && currentTrack.videoUrl && fullPlayerOpen);
+
+    if (hlsRef.current) {
+      hlsRef.current.destroy();
+      hlsRef.current = null;
+    }
+
+    const activeEl: HTMLMediaElement | null = useRealVideoEl ? videoEl : audioEl;
+    const inactiveEl: HTMLMediaElement | null = useRealVideoEl ? audioEl : videoEl;
+
+    if (inactiveEl) {
+      inactiveEl.pause();
+    }
+
+    if (!activeEl) return;
+
+    const src = useRealVideoEl
+      ? currentTrack.videoUrl!
+      : currentTrack.audioUrl || currentTrack.videoUrl || '';
+
+    if (!src) return;
+
+    const needsLoad = activeEl.getAttribute('data-sonora-src') !== src;
+    if (needsLoad) {
+      activeEl.setAttribute('data-sonora-src', src);
+      if (currentTrack.isHls && Hls.isSupported()) {
+        const hls = new Hls();
+        hls.loadSource(src);
+        hls.attachMedia(activeEl);
+        hlsRef.current = hls;
+      } else {
+        activeEl.src = src;
+      }
+    }
+
+    sonoraDsp.attachElement(activeEl);
+    sonoraDsp.applySettings(eqSettings);
+
+    if (isPlaying) {
+      sonoraDsp.resume();
+      activeEl.play().catch(() => {});
+    } else {
+      activeEl.pause();
+    }
+  }, [currentTrack, isYoutubePlayback, playerMode, fullPlayerOpen, isPlaying, eqSettings]);
+
+  // Wire HTML5 media events + Crossfade
+  useEffect(() => {
+    const activeEl = getActiveMediaElement();
+    if (!activeEl) return;
+
+    const onTimeUpdate = () => {
+      const t = activeEl.currentTime || 0;
+      const d = activeEl.duration || currentTrack?.duration || 0;
+      setCurrentTime(t);
+      if (Number.isFinite(d) && d > 0) setDuration(d);
+
+      if (eqSettings.crossfadeSeconds > 0 && d > eqSettings.crossfadeSeconds + 2) {
+        const remaining = d - t;
+        if (remaining <= eqSettings.crossfadeSeconds && remaining > 0) {
+          activeEl.volume = Math.max(0.15, remaining / eqSettings.crossfadeSeconds);
+        } else if (activeEl.volume !== 1) {
+          activeEl.volume = 1;
+        }
+      }
+
+      if ('mediaSession' in navigator && Number.isFinite(d) && d > 0) {
+        try {
+          navigator.mediaSession.setPositionState({
+            duration: d,
+            playbackRate: activeEl.playbackRate || 1,
+            position: Math.min(t, d),
+          });
+        } catch {
+          // Ignore
+        }
+      }
+    };
+
+    const onEnded = () => {
+      activeEl.volume = 1;
+      handleNext();
+    };
+
+    activeEl.addEventListener('timeupdate', onTimeUpdate);
+    activeEl.addEventListener('loadedmetadata', onTimeUpdate);
+    activeEl.addEventListener('ended', onEnded);
+
+    return () => {
+      activeEl.removeEventListener('timeupdate', onTimeUpdate);
+      activeEl.removeEventListener('loadedmetadata', onTimeUpdate);
+      activeEl.removeEventListener('ended', onEnded);
+    };
+  }, [getActiveMediaElement, currentTrack, eqSettings.crossfadeSeconds, handleNext]);
+
+  // Media Session API (Lock screen & Bluetooth controls)
+  useEffect(() => {
+    if (!('mediaSession' in navigator) || !currentTrack) return;
+
+    navigator.mediaSession.metadata = new MediaMetadata({
+      title: currentTrack.title,
+      artist: currentTrack.artist,
+      album: currentTrack.album,
+      artwork: [{ src: currentTrack.coverUrl, sizes: '512x512', type: 'image/jpeg' }],
+    });
+    navigator.mediaSession.playbackState = isPlaying ? 'playing' : 'paused';
+
+    const handlers: Array<[MediaSessionAction, MediaSessionActionHandler]> = [
+      ['play', () => setIsPlaying(true)],
+      ['pause', () => setIsPlaying(false)],
+      ['previoustrack', handlePrev],
+      ['nexttrack', handleNext],
+      ['seekto', (details) => { if (details.seekTime != null) handleSeek(details.seekTime); }],
+      ['seekbackward', (details) => handleSeek(Math.max(0, currentTime - (details.seekOffset || 10)))],
+      ['seekforward', (details) => handleSeek(Math.min(duration, currentTime + (details.seekOffset || 10)))],
+    ];
+
+    for (const [action, handler] of handlers) {
+      try {
+        navigator.mediaSession.setActionHandler(action, handler);
+      } catch {
+        // Unsupported action
+      }
+    }
+  }, [currentTrack, isPlaying, handlePrev, handleNext, handleSeek, currentTime, duration]);
+
+  const handlePlayTrack = useCallback((track: MediaItem, mode: 'audio' | 'video' = 'audio') => {
+    sonoraDsp.resume();
+    setTracks((prev) =>
+      prev.map((t) => (t.id === track.id ? { ...t, lastPlayedAt: Date.now() } : t))
+    );
+    setQueue((prev) => (prev.some((q) => q.id === track.id) ? prev : [track, ...prev]));
+    setCurrentTrackId(track.id);
+    setPlayerMode(mode);
+    setCurrentTime(0);
+    setDuration(track.duration || 0);
+    setIsPlaying(true);
+    if (mode === 'video') {
+      setFullPlayerOpen(true);
+    }
+  }, []);
+
+  const handlePlayPlaylist = useCallback(
+    (playlist: Playlist) => {
+      const playlistTracks = playlist.trackIds
+        .map((id) => tracks.find((t) => t.id === id))
+        .filter((t): t is MediaItem => Boolean(t));
+      if (playlistTracks.length === 0) return;
+      setQueue(playlistTracks);
+      handlePlayTrack(playlistTracks[0], 'audio');
+    },
+    [tracks, handlePlayTrack]
+  );
+
+  const handleToggleFavorite = useCallback((id: string) => {
+    setTracks((prev) => prev.map((t) => (t.id === id ? { ...t, isFavorite: !t.isFavorite } : t)));
+  }, []);
+
+  const handleSaveMetadata = useCallback((updated: MediaItem) => {
+    setTracks((prev) => prev.map((t) => (t.id === updated.id ? updated : t)));
+    setQueue((prev) => prev.map((t) => (t.id === updated.id ? updated : t)));
+  }, []);
+
+  const handleImportLocalFiles = useCallback(
+    async (files: FileList) => {
+      const imported: MediaItem[] = [];
+      for (const file of Array.from(files)) {
+        const isVideo = file.type.startsWith('video/') || /\.(mp4|mkv|webm|mov)$/i.test(file.name);
+        const id = `local-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        const blobUrl = URL.createObjectURL(file);
+
+        const detectedDuration = await new Promise<number>((resolve) => {
+          const probe = document.createElement(isVideo ? 'video' : 'audio');
+          probe.preload = 'metadata';
+          probe.onloadedmetadata = () => resolve(Number.isFinite(probe.duration) ? Math.round(probe.duration) : 0);
+          probe.onerror = () => resolve(0);
+          probe.src = blobUrl;
+        });
+
+        await saveMediaBlob(id, isVideo ? 'video' : 'audio', file);
+        blobUrlCacheRef.current.set(`${id}:${isVideo ? 'video' : 'audio'}`, blobUrl);
+
+        const cleanName = file.name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ');
+        const ext = file.name.split('.').pop()?.toUpperCase() || (isVideo ? 'MP4' : 'AUDIO');
+
+        imported.push({
+          id,
+          title: cleanName,
+          artist: 'Biblioteca local',
+          album: 'Archivos importados',
+          year: new Date().getFullYear(),
+          duration: detectedDuration,
+          genre: isVideo ? 'Video local' : 'Audio local',
+          coverUrl: COVER_MIDNIGHT,
+          accentColor: '#1DB954',
+          audioUrl: blobUrl,
+          videoUrl: isVideo ? blobUrl : undefined,
+          hasVideo: isVideo,
+          format: ext,
+          sizeBytes: file.size,
+          isDownloaded: true,
+          isLocalImport: true,
+          addedAt: Date.now(),
+        });
+      }
+
+      if (imported.length > 0) {
+        setTracks((prev) => [...imported, ...prev]);
+        setQueue((prev) => [...imported, ...prev]);
+        refreshStorageStats();
+      }
+    },
+    [refreshStorageStats]
+  );
+
+  // Real FFmpeg transcode & chunked download runner
+  const startTaskDownload = useCallback(
+    async (task: DownloadTask) => {
+      const controller = new AbortController();
+      abortControllersRef.current.set(task.id, controller);
+
+      setDownloadTasks((prev) =>
+        prev.map((t) => (t.id === task.id ? { ...t, status: 'downloading', errorMessage: undefined } : t))
+      );
+
+      try {
+        // Strip /api/proxy wrapper if present so ffmpeg fetches clean upstream URL
+        let rawSource = task.sourceUrl;
+        if (rawSource.startsWith('/api/proxy?url=')) {
+          rawSource = decodeURIComponent(rawSource.replace('/api/proxy?url=', ''));
+        }
+
+        const params = new URLSearchParams({
+          mediaId: task.mediaId,
+          url: rawSource,
+          mode: task.mode,
+          format: task.formatLabel,
+          bitrate: task.qualityLabel,
+          resolution: task.qualityLabel,
+          title: task.title,
+          artist: task.artist,
+          album: task.artist,
+          sourceApp: 'Sonora',
+          cover:
+            task.coverUrl.startsWith('/src/assets/images/') || task.coverUrl.startsWith('http')
+              ? task.coverUrl
+              : '',
+          filename: task.filename,
+          saveToVault: task.id.includes('novault') ? '0' : '1',
+        });
+
+        const resp = await fetch(`/api/transcode-download?${params.toString()}`, {
+          signal: controller.signal,
+        });
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+
+        const total = Number(resp.headers.get('content-length')) || task.totalBytes || 3500000;
+        const reader = resp.body?.getReader();
+        const chunks: BlobPart[] = [];
+        let received = 0;
+        const startMs = performance.now();
+
+        if (reader) {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (value) {
+              chunks.push(value);
+              received += value.length;
+              const elapsedSec = Math.max(0.2, (performance.now() - startMs) / 1000);
+              const speed = received / elapsedSec;
+              const pct = Math.min(98, (received / Math.max(total, received)) * 100);
+              setDownloadTasks((prev) =>
+                prev.map((t) =>
+                  t.id === task.id
+                    ? {
+                        ...t,
+                        downloadedBytes: received,
+                        totalBytes: Math.max(total, received),
+                        progress: pct,
+                        speedBytesPerSec: speed,
+                      }
+                    : t
+                )
+              );
+            }
+          }
+        } else {
+          const buf = await resp.arrayBuffer();
+          chunks.push(new Uint8Array(buf));
+          received = buf.byteLength;
+        }
+
+        const vaultFileHeader = resp.headers.get('x-sonora-vault-file') || '';
+        const mime =
+          resp.headers.get('content-type') ||
+          (task.mode === 'video' ? 'video/mp4' : task.formatLabel === 'M4A' ? 'audio/mp4' : 'audio/mpeg');
+        const blob = new Blob(chunks, { type: mime });
+        const kind = task.mode === 'video' ? 'video' : 'audio';
+
+        try {
+          await saveMediaBlob(task.mediaId, kind, blob);
+        } catch {
+          // Proceed even if IndexedDB storage quota is reached on large HD MP4 files
+        }
+        const objectUrl = URL.createObjectURL(blob);
+        blobUrlCacheRef.current.set(`${task.mediaId}:${kind}`, objectUrl);
+        const vaultStreamUrl = vaultFileHeader
+          ? `/api/vault/file/${encodeURIComponent(vaultFileHeader)}`
+          : objectUrl;
+
+        setTracks((prev) => {
+          const exists = prev.some((tr) => tr.id === task.mediaId);
+          if (exists) {
+            return prev.map((tr) =>
+              tr.id === task.mediaId
+                ? {
+                    ...tr,
+                    isDownloaded: true,
+                    sizeBytes: blob.size,
+                    format: `${task.formatLabel} ${task.qualityLabel}`,
+                    sourceUrl: tr.sourceUrl || task.sourceUrl,
+                    audioUrl: kind === 'audio' ? objectUrl : tr.audioUrl || objectUrl,
+                    videoUrl: kind === 'video' ? vaultStreamUrl : tr.videoUrl,
+                    hasVideo: tr.hasVideo || kind === 'video',
+                  }
+                : tr
+            );
+          }
+          const newItem: MediaItem = {
+            id: task.mediaId,
+            title: task.title,
+            artist: task.artist,
+            album: 'Descargas',
+            year: new Date().getFullYear(),
+            duration: 0,
+            genre: task.mode === 'video' ? 'Video descargado' : 'Audio descargado',
+            coverUrl: task.coverUrl,
+            accentColor: '#1DB954',
+            audioUrl: kind === 'audio' ? objectUrl : vaultStreamUrl,
+            videoUrl: kind === 'video' ? vaultStreamUrl : undefined,
+            hasVideo: task.mode === 'video',
+            format: `${task.formatLabel} ${task.qualityLabel}`,
+            sizeBytes: blob.size,
+            isDownloaded: true,
+            sourceUrl: task.sourceUrl,
+            addedAt: Date.now(),
+          };
+          return [newItem, ...prev];
+        });
+
+        setDownloadTasks((prev) =>
+          prev.map((t) =>
+            t.id === task.id
+              ? { ...t, status: 'completed', progress: 100, downloadedBytes: blob.size, totalBytes: blob.size }
+              : t
+          )
+        );
+        refreshStorageStats();
+        fetchVault();
+
+        if (task.saveToDevice) {
+          const a = document.createElement('a');
+          a.href = vaultFileHeader
+            ? `/api/vault/file/${encodeURIComponent(vaultFileHeader)}?download=1`
+            : objectUrl;
+          a.download = task.filename;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+        }
+
+        setNotifications((prev) => [
+          {
+            id: `dl-${Date.now()}`,
+            title: 'Descarga completada',
+            detail: `${task.title} (${task.formatLabel} · ${task.qualityLabel}) lista sin conexión.`,
+            timestamp: Date.now(),
+            read: false,
+          },
+          ...prev,
+        ]);
+      } catch (err) {
+        if ((err as Error)?.name === 'AbortError') return;
+        setDownloadTasks((prev) =>
+          prev.map((t) =>
+            t.id === task.id
+              ? { ...t, status: 'error', errorMessage: 'Error al descargar o convertir. Pulsa reintentar.' }
+              : t
+          )
+        );
+      } finally {
+        abortControllersRef.current.delete(task.id);
+      }
+    },
+    [refreshStorageStats]
+  );
+
+  const handleConfirmDownload = useCallback(
+    (choice: DownloadChoice, resolvedTarget: DownloadSheetTarget) => {
+      const mediaId = resolvedTarget.mediaId || `dl-${Date.now()}`;
+      const ext =
+        choice.mode === 'video'
+          ? 'mp4'
+          : choice.audioFormat === 'Opus'
+            ? 'opus'
+            : choice.audioFormat === 'M4A'
+              ? 'm4a'
+              : 'mp3';
+      const safeName = resolvedTarget.title.replace(/[^a-zA-Z0-9_-]+/g, '_').toLowerCase() || 'sonora_track';
+      const task: DownloadTask = {
+        id: `task-${Date.now()}${choice.saveToVault ? '' : '-novault'}`,
+        mediaId,
+        title: resolvedTarget.title,
+        artist: resolvedTarget.artist,
+        coverUrl: resolvedTarget.coverUrl,
+        sourceUrl: resolvedTarget.url,
+        filename: `${safeName}.${ext}`,
+        mode: choice.mode,
+        formatLabel: choice.mode === 'video' ? 'MP4' : choice.audioFormat,
+        qualityLabel: choice.mode === 'video' ? choice.videoResolution : choice.audioBitrate,
+        status: 'queued',
+        progress: 0,
+        downloadedBytes: 0,
+        totalBytes: resolvedTarget.sizeBytes || 0,
+        speedBytesPerSec: 0,
+        saveToDevice: choice.saveToDevice,
+        createdAt: Date.now(),
+      };
+
+      setDownloadTasks((prev) => [task, ...prev]);
+      setDownloadTarget(null);
+      setActiveTab('downloads');
+      startTaskDownload(task);
+    },
+    [startTaskDownload]
+  );
+
+  const handlePauseTask = useCallback((id: string) => {
+    abortControllersRef.current.get(id)?.abort();
+    setDownloadTasks((prev) => prev.map((t) => (t.id === id ? { ...t, status: 'paused' } : t)));
+  }, []);
+
+  const handleResumeTask = useCallback(
+    (id: string) => {
+      const task = downloadTasks.find((t) => t.id === id);
+      if (task) startTaskDownload(task);
+    },
+    [downloadTasks, startTaskDownload]
+  );
+
+  const handleCancelTask = useCallback((id: string) => {
+    abortControllersRef.current.get(id)?.abort();
+    setDownloadTasks((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  const handleTestAudioDucking = useCallback(() => {
+    if (!appSettings.audioFocusDucking) return;
+    sonoraDsp.setDucking(true);
+    setTimeout(() => {
+      sonoraDsp.setDucking(false);
+    }, 2500);
+  }, [appSettings.audioFocusDucking]);
+
+  const activeDownloadsCount = downloadTasks.filter(
+    (t) => t.status === 'downloading' || t.status === 'queued'
+  ).length;
+
+  const navItems: Array<{ id: TabId; label: string; icon: React.ComponentType<{ className?: string }> }> = [
+    { id: 'home', label: 'Inicio', icon: Home },
+    { id: 'search', label: 'Buscar', icon: Search },
+    { id: 'library', label: 'Tu Biblioteca', icon: Library },
+    { id: 'downloads', label: 'Descargas', icon: Download },
+  ];
+
+  const openDownloadForTrack = (track: MediaItem) => {
+    const usableUrl =
+      [track.videoUrl, track.sourceUrl, track.audioUrl].find((u) => u && !u.startsWith('blob:')) || '';
+    setDownloadTarget({
+      mediaId: track.id,
+      url: usableUrl,
+      youtubeId: track.youtubeId,
+      sourceApp: track.sourceApp,
+      title: track.title,
+      artist: track.artist,
+      album: track.album,
+      coverUrl: track.coverUrl,
+      hasVideo: track.hasVideo,
+      sizeBytes: track.sizeBytes,
+    });
+  };
+
+  return (
+    <div className="min-h-screen bg-[#121212] text-white flex flex-col lg:flex-row">
+      <audio ref={audioRef} crossOrigin="anonymous" preload="metadata" />
+
+      {/* Desktop Left Sidebar */}
+      <aside className="hidden lg:flex lg:flex-col lg:w-64 lg:fixed lg:inset-y-0 lg:left-0 bg-[#0A0A0A] border-r border-white/10 p-5 pb-28 justify-between">
+        <div className="space-y-7">
+          <div className="flex items-center gap-2.5 px-2">
+            <div className="w-8 h-8 rounded-lg bg-[var(--sonora-accent)] flex items-center justify-center text-black">
+              <Disc3 className="w-5 h-5" />
+            </div>
+            <span className="font-display text-xl font-extrabold tracking-tight text-white">Sonora</span>
+          </div>
+
+          <nav className="space-y-1">
+            {navItems.map((item) => {
+              const Icon = item.icon;
+              const active = activeTab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setActiveTab(item.id)}
+                  className={`w-full min-h-[44px] px-3.5 rounded-xl flex items-center justify-between text-sm font-semibold transition-colors ${
+                    active ? 'bg-[#202020] text-white' : 'text-zinc-400 hover:text-white hover:bg-white/5'
+                  }`}
+                >
+                  <span className="flex items-center gap-3">
+                    <Icon className={`w-5 h-5 ${active ? 'text-[var(--sonora-accent)]' : ''}`} />
+                    <span>{item.label}</span>
+                  </span>
+                  {item.id === 'downloads' && activeDownloadsCount > 0 && (
+                    <span className="text-xs font-mono tabular-nums text-[var(--sonora-accent)]">
+                      {activeDownloadsCount}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </nav>
+
+          <div className="space-y-2 pt-2 border-t border-white/10">
+            <p className="px-3 text-xs font-semibold text-zinc-400">Tus playlists</p>
+            <div className="space-y-1 max-h-48 overflow-y-auto">
+              {playlists.map((pl) => (
+                <button
+                  key={pl.id}
+                  type="button"
+                  onClick={() => handlePlayPlaylist(pl)}
+                  className="w-full px-3 py-2 rounded-lg text-left text-xs font-medium text-zinc-300 hover:text-white hover:bg-white/5 truncate transition-colors"
+                >
+                  {pl.name}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        <div className="space-y-2 pt-4 border-t border-white/10">
+          <PWAInstallButton
+            onOpenApkCenter={() => {
+              setSettingsInitialSection('apk');
+              setSettingsOpen(true);
+            }}
+          />
+          <button
+            type="button"
+            onClick={() => setEqOpen(true)}
+            className="w-full min-h-[42px] px-3.5 rounded-xl bg-[#181818] hover:bg-[#222222] text-xs font-semibold text-zinc-200 flex items-center gap-2.5 transition-colors"
+          >
+            <Sliders className="w-4 h-4 text-[var(--sonora-accent)]" />
+            <span>Ecualizador ({eqSettings.preset})</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setSettingsInitialSection('architecture');
+              setSettingsOpen(true);
+            }}
+            className="w-full min-h-[42px] px-3.5 rounded-xl bg-[#181818] hover:bg-[#222222] text-xs font-semibold text-zinc-200 flex items-center gap-2.5 transition-colors"
+          >
+            <Code2 className="w-4 h-4 text-zinc-400" />
+            <span>Arquitectura Flutter</span>
+          </button>
+        </div>
+      </aside>
+
+      {/* Main Scrollable Content Area */}
+      <main className="flex-1 lg:pl-64 min-w-0">
+        <div className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 pt-4 pb-36 lg:pb-28">
+          {activeTab === 'home' && (
+            <HomeView
+              tracks={tracks}
+              playlists={playlists}
+              notifications={notifications}
+              currentTrackId={currentTrack?.id}
+              isPlaying={isPlaying}
+              onPlayTrack={handlePlayTrack}
+              onPlayPlaylist={handlePlayPlaylist}
+              onOpenDownload={openDownloadForTrack}
+              onOpenSettings={() => {
+                setSettingsInitialSection('settings');
+                setSettingsOpen(true);
+              }}
+              onOpenApkCenter={() => {
+                setSettingsInitialSection('apk');
+                setSettingsOpen(true);
+              }}
+              onMarkNotificationsRead={() =>
+                setNotifications((prev) => prev.map((n) => ({ ...n, read: true })))
+              }
+            />
+          )}
+
+          {activeTab === 'search' && (
+            <SearchAndUrlView
+              tracks={tracks}
+              currentTrackId={currentTrack?.id}
+              onPlayTrack={handlePlayTrack}
+              onOpenDownload={setDownloadTarget}
+              onAddExternalTrack={(extTrack, playImmediately, mode) => {
+                setTracks((prev) =>
+                  prev.some((t) => t.id === extTrack.id) ? prev : [extTrack, ...prev]
+                );
+                if (playImmediately) {
+                  handlePlayTrack(extTrack, mode || (extTrack.hasVideo ? 'video' : 'audio'));
+                }
+              }}
+            />
+          )}
+
+          {activeTab === 'library' && (
+            <LibraryView
+              tracks={tracks}
+              playlists={playlists}
+              currentTrackId={currentTrack?.id}
+              onPlayTrack={handlePlayTrack}
+              onPlayPlaylist={handlePlayPlaylist}
+              onToggleFavorite={handleToggleFavorite}
+              onOpenEditMetadata={(track) => setEditingTrack(track)}
+              onOpenDownload={openDownloadForTrack}
+              onImportLocalFiles={handleImportLocalFiles}
+              onCreatePlaylist={(name, description) => {
+                const newPl: Playlist = {
+                  id: `pl-${Date.now()}`,
+                  name,
+                  description,
+                  coverUrl: tracks[0]?.coverUrl || COVER_MIDNIGHT,
+                  trackIds: tracks.slice(0, 3).map((t) => t.id),
+                  createdAt: Date.now(),
+                };
+                setPlaylists((prev) => [newPl, ...prev]);
+              }}
+              onDeleteTrack={async (id) => {
+                await deleteMediaBlob(id);
+                setTracks((prev) => prev.filter((t) => t.id !== id));
+                setQueue((prev) => prev.filter((t) => t.id !== id));
+                refreshStorageStats();
+              }}
+            />
+          )}
+
+          {activeTab === 'downloads' && (
+            <DownloadsView
+              tasks={downloadTasks}
+              offlineTracks={tracks.filter((t) => t.isDownloaded)}
+              vaultItems={vaultItems}
+              vaultBytes={vaultBytes}
+              storageBytes={storageBytes}
+              onPauseTask={handlePauseTask}
+              onResumeTask={handleResumeTask}
+              onRetryTask={handleResumeTask}
+              onCancelTask={handleCancelTask}
+              onClearCompleted={() =>
+                setDownloadTasks((prev) => prev.filter((t) => t.status !== 'completed'))
+              }
+              onPlayTrack={handlePlayTrack}
+              onPlayVaultEntry={(entry, mode) => {
+                const fileUrl = `/api/vault/file/${encodeURIComponent(entry.filename)}`;
+                handlePlayTrack(
+                  {
+                    id: entry.id,
+                    title: entry.title,
+                    artist: entry.artist,
+                    album: entry.album || 'Archivo Especial Sonora',
+                    year: new Date().getFullYear(),
+                    duration: entry.duration,
+                    genre: entry.hasVideo ? 'Video Bóveda' : 'Audio Bóveda',
+                    coverUrl: entry.coverUrl || COVER_MIDNIGHT,
+                    accentColor: '#1DB954',
+                    audioUrl: fileUrl,
+                    videoUrl: entry.hasVideo ? fileUrl : undefined,
+                    hasVideo: entry.hasVideo,
+                    format: `${entry.format} ${entry.quality}`,
+                    sizeBytes: entry.sizeBytes,
+                    sourceApp: entry.sourceApp,
+                    isFullTrack: entry.isFullTrack,
+                    isDownloaded: true,
+                    addedAt: entry.addedAt,
+                  },
+                  mode
+                );
+              }}
+              onDeleteVaultEntry={async (id) => {
+                await fetch(`/api/vault/${encodeURIComponent(id)}`, { method: 'DELETE' });
+                await fetchVault();
+              }}
+              onImportSonorapack={async (file) => {
+                try {
+                  const text = await file.text();
+                  const resp = await fetch('/api/vault/import', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: text,
+                  });
+                  if (resp.ok) {
+                    await fetchVault();
+                    setNotifications((prev) => [
+                      {
+                        id: `pack-${Date.now()}`,
+                        title: 'Archivo .sonorapack importado',
+                        detail: 'Las canciones completas ya están disponibles en Sonora.',
+                        timestamp: Date.now(),
+                        read: false,
+                      },
+                      ...prev,
+                    ]);
+                  }
+                } catch {
+                  // Ignore invalid file
+                }
+              }}
+              onOpenDownloadSheet={openDownloadForTrack}
+            />
+          )}
+        </div>
+      </main>
+
+      <MiniPlayer
+        track={currentTrack}
+        isPlaying={isPlaying}
+        currentTime={currentTime}
+        duration={duration || currentTrack?.duration || 0}
+        onTogglePlay={handleTogglePlay}
+        onToggleFavorite={handleToggleFavorite}
+        onNext={handleNext}
+        onPrev={handlePrev}
+        onOpenFull={() => setFullPlayerOpen(true)}
+        onOpenEq={() => setEqOpen(true)}
+      />
+
+      <nav
+        aria-label="Navegación principal"
+        className="lg:hidden fixed bottom-0 left-0 right-0 z-30 h-[60px] pb-safe bg-[#121212]/95 backdrop-blur-lg border-t border-white/10 grid grid-cols-4 items-center"
+      >
+        {navItems.map((item) => {
+          const Icon = item.icon;
+          const active = activeTab === item.id;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => setActiveTab(item.id)}
+              className={`relative flex flex-col items-center justify-center h-full transition-colors ${
+                active ? 'text-white' : 'text-zinc-400 hover:text-zinc-200'
+              }`}
+            >
+              <Icon className={`w-5 h-5 ${active ? 'text-[var(--sonora-accent)]' : ''}`} />
+              <span className="text-[10px] font-semibold tracking-tight mt-1 whitespace-nowrap">
+                {item.label}
+              </span>
+              {item.id === 'downloads' && activeDownloadsCount > 0 && (
+                <span className="absolute top-1.5 right-5 text-[10px] font-mono tabular-nums text-[var(--sonora-accent)]">
+                  {activeDownloadsCount}
+                </span>
+              )}
+            </button>
+          );
+        })}
+      </nav>
+
+      <FullPlayerModal
+        open={fullPlayerOpen}
+        track={currentTrack}
+        playerMode={playerMode}
+        onChangeMode={setPlayerMode}
+        isPlaying={isPlaying}
+        currentTime={currentTime}
+        duration={duration || currentTrack?.duration || 0}
+        shuffle={shuffle}
+        repeat={repeat}
+        queue={queue}
+        videoElementRef={videoRef}
+        ytContainerRef={ytContainerRef}
+        onClose={() => setFullPlayerOpen(false)}
+        onTogglePlay={handleTogglePlay}
+        onSeek={handleSeek}
+        onNext={handleNext}
+        onPrev={handlePrev}
+        onToggleShuffle={() => setShuffle((v) => !v)}
+        onCycleRepeat={() =>
+          setRepeat((r) => (r === 'off' ? 'all' : r === 'all' ? 'one' : 'off'))
+        }
+        onToggleFavorite={handleToggleFavorite}
+        onOpenEq={() => setEqOpen(true)}
+        onOpenDownload={openDownloadForTrack}
+        onOpenEditMetadata={(track) => setEditingTrack(track)}
+        onPlayFromQueue={(qTrack) => handlePlayTrack(qTrack, playerMode)}
+        onRemoveFromQueue={(id) => setQueue((prev) => prev.filter((q) => q.id !== id))}
+      />
+
+      <EqualizerModal
+        open={eqOpen}
+        settings={eqSettings}
+        onChange={setEqSettings}
+        onClose={() => setEqOpen(false)}
+      />
+
+      <FormatQualitySheet
+        item={downloadTarget}
+        onClose={() => setDownloadTarget(null)}
+        onConfirm={handleConfirmDownload}
+      />
+
+      <MetadataEditorModal
+        track={editingTrack}
+        onClose={() => setEditingTrack(null)}
+        onSave={handleSaveMetadata}
+      />
+
+      <SettingsAndArchModal
+        open={settingsOpen}
+        initialSection={settingsInitialSection}
+        settings={appSettings}
+        onChangeSettings={setAppSettings}
+        onTestAudioDucking={handleTestAudioDucking}
+        onClose={() => setSettingsOpen(false)}
+      />
+
+      <OfflineIndicator />
+    </div>
+  );
+}

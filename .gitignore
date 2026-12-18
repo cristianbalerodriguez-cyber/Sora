@@ -1,0 +1,14 @@
+node_modules/
+build/
+dist/
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example
+sonora_vault/*.mp3
+sonora_vault/*.mp4
+sonora_vault/*.m4a
+sonora_vault/*.opus
+sonora_vault/*.webm
+

@@ -50,7 +50,7 @@ export const SettingsAndArchModal: React.FC<SettingsAndArchModalProps> = ({
   if (!open) return null;
 
   const originUrl = typeof window !== 'undefined' ? window.location.origin : 'https://sonora.app';
-  const capacitorCmd = `npm install && npm run build\nnpm install @capacitor/core @capacitor/cli @capacitor/android\nnpx cap add android && npx cap sync android\ncd android && ./gradlew assembleDebug`;
+  const capacitorCmd = `npm install --legacy-peer-deps && npm run build\nnpm install --legacy-peer-deps @capacitor/core@^7 @capacitor/cli@^7 @capacitor/android@^7\nnpx cap add android && npx cap sync android\ncd android && ./gradlew assembleDebug`;
 
   const activeCode =
     archTab === 'tree'
@@ -293,13 +293,16 @@ export const SettingsAndArchModal: React.FC<SettingsAndArchModalProps> = ({
                   </div>
                 </div>
 
-                <div className="p-3.5 rounded-xl bg-[#181818] border border-white/10 space-y-2">
+                <div className="p-3.5 rounded-xl bg-[#181818] border border-white/10 space-y-2.5">
                   <p className="text-xs font-semibold text-white">Cómo obtener tu archivo .APK en 3 pasos gratis:</p>
                   <ol className="text-xs text-zinc-300 space-y-1.5 list-decimal list-inside leading-relaxed">
-                    <li>Descarga el proyecto en ZIP o sincronízalo con una cuenta gratuita en <strong>GitHub</strong> (desde los botones de la barra superior de AI Studio — no requiere método de pago).</li>
+                    <li>Conecta tu cuenta gratuita de <strong>GitHub</strong> desde el botón de sincronización y sube el proyecto a un repositorio.</li>
                     <li>En tu repositorio de GitHub, ve a la pestaña <strong>Actions → Build Sonora Android APK → Run workflow</strong>.</li>
                     <li>En ~3 minutos descarga el archivo compilado <strong>sonora-android-apk</strong> (<span className="font-mono text-zinc-200">app-debug.apk</span>) e instálalo directamente en tu teléfono Android.</li>
                   </ol>
+                  <div className="p-2.5 rounded-lg bg-amber-500/10 border border-amber-500/30 text-xs text-amber-200 leading-relaxed">
+                    <strong>¿No te aparece en Actions?</strong> A veces GitHub omite la carpeta oculta <span className="font-mono">.github</span> al sincronizar. Descarga el archivo abajo, entra a tu repositorio en GitHub → <strong>Add file → Create new file</strong>, pon como nombre exactamente <span className="font-mono select-all">.github/workflows/build-android-apk.yml</span>, pega el contenido y pulsa <strong>Commit changes</strong>.
+                  </div>
                 </div>
 
                 <div className="space-y-2">
@@ -315,11 +318,19 @@ export const SettingsAndArchModal: React.FC<SettingsAndArchModalProps> = ({
                     </button>
                   </div>
                   <pre className="p-3.5 rounded-xl bg-[#0D0D0D] border border-white/10 text-xs font-mono text-zinc-200 overflow-x-auto">
-                    <code>{`npm install && npm run build\nnpm install @capacitor/core @capacitor/cli @capacitor/android\nnpx cap add android && npx cap sync android\ncd android && ./gradlew assembleDebug`}</code>
+                    <code>{`npm install --legacy-peer-deps && npm run build\nnpm install --legacy-peer-deps @capacitor/core@^7 @capacitor/cli@^7 @capacitor/android@^7\nnpx cap add android && npx cap sync android\ncd android && ./gradlew assembleDebug`}</code>
                   </pre>
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2.5 pt-1">
+                  <a
+                    href="/api/apk-workflow"
+                    download="build-android-apk.yml"
+                    className="min-h-[42px] px-4 rounded-xl bg-[var(--sonora-accent)] hover:brightness-110 text-xs font-bold text-black inline-flex items-center gap-2 transition-colors"
+                  >
+                    <Download className="w-4 h-4" />
+                    <span>Descargar build-android-apk.yml</span>
+                  </a>
                   <a
                     href={`/api/android-apk-kit?origin=${encodeURIComponent(originUrl)}`}
                     download="sonora-android-apk-kit.json"

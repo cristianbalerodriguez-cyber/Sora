@@ -1321,6 +1321,17 @@ npx @bubblewrap/cli build
     res.send(JSON.stringify(kit, null, 2));
   });
 
+  app.get('/api/apk-workflow', (_req, res) => {
+    const wfPath = path.resolve(__dirname, '.github', 'workflows', 'build-android-apk.yml');
+    if (!fs.existsSync(wfPath)) {
+      res.status(404).json({ error: 'Archivo de flujo no encontrado.' });
+      return;
+    }
+    res.setHeader('Content-Type', 'text/yaml; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="build-android-apk.yml"');
+    res.sendFile(wfPath);
+  });
+
   // Probe external HTTP/HTTPS or HLS (.m3u8) URL
   app.post('/api/probe', async (req, res) => {
     try {

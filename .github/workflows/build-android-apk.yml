@@ -26,33 +26,25 @@ jobs:
 
       - name: Install dependencies & build web bundle
         run: |
-          npm install
+          npm install --legacy-peer-deps
           npm run build
 
       - name: Add Capacitor Android platform
         run: |
-          npm install @capacitor/core @capacitor/cli @capacitor/android
+          npm install --legacy-peer-deps @capacitor/core@^7 @capacitor/cli@^7 @capacitor/android@^7
+          if [ ! -f capacitor.config.json ]; then
+            echo '{"appId":"app.sonora.multimedia","appName":"Sonora","webDir":"dist","server":{"androidScheme":"https","cleartext":true},"android":{"backgroundColor":"#121212","allowMixedContent":true}}' > capacitor.config.json
+          fi
+          rm -rf android
           npx cap add android
           npx cap sync android
 
       - name: Configure Android permissions and app icon
         run: |
           MANIFEST="android/app/src/main/AndroidManifest.xml"
-          python3 -c '
-          p = "android/app/src/main/AndroidManifest.xml"
-          s = open(p).read()
-          perms = """
-              <uses-permission android:name="android.permission.INTERNET" />
-              <uses-permission android:name="android.permission.WAKE_LOCK" />
-              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
-              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
-              <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
-              <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
-          """
-          if "FOREGROUND_SERVICE_MEDIA_PLAYBACK" not in s:
-              s = s.replace("<application", perms + "\n    <application", 1)
-          open(p, "w").write(s)
-          '
+          if ! grep -q "FOREGROUND_SERVICE_MEDIA_PLAYBACK" "$MANIFEST"; then
+            sed -i 's|<application|<uses-permission android:name="android.permission.WAKE_LOCK" />\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />\n    <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />\n    <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />\n    <application|' "$MANIFEST"
+          fi
           for d in android/app/src/main/res/mipmap-*; do
             if [ -f public/pwa-512x512.png ]; then
               cp public/pwa-512x512.png "$d/ic_launcher.png"

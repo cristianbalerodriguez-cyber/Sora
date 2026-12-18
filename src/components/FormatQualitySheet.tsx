@@ -55,7 +55,8 @@ export const FormatQualitySheet: React.FC<FormatQualitySheetProps> = ({ item, on
     setAlternatives([]);
     setSelectedAltId(null);
 
-    if (item.youtubeId && !item.url) {
+    const isYoutubeWebUrl = /youtube\.com\/|youtu\.be\//i.test(item.url || '');
+    if (item.youtubeId && (!item.url || isYoutubeWebUrl)) {
       setResolvingYt(true);
       fetch('/api/resolve-youtube', {
         method: 'POST',

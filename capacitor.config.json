@@ -1,0 +1,13 @@
+{
+  "appId": "app.sonora.multimedia",
+  "appName": "Sonora",
+  "webDir": "dist",
+  "server": {
+    "androidScheme": "https",
+    "cleartext": true
+  },
+  "android": {
+    "backgroundColor": "#121212",
+    "allowMixedContent": true
+  }
+}

@@ -50,7 +50,7 @@ export const SettingsAndArchModal: React.FC<SettingsAndArchModalProps> = ({
   if (!open) return null;
 
   const originUrl = typeof window !== 'undefined' ? window.location.origin : 'https://sonora.app';
-  const bubblewrapCmd = `npx @bubblewrap/cli init --manifest="${originUrl}/manifest.webmanifest"\nnpx @bubblewrap/cli build`;
+  const capacitorCmd = `npm install && npm run build\nnpm install @capacitor/core @capacitor/cli @capacitor/android\nnpx cap add android && npx cap sync android\ncd android && ./gradlew assembleDebug`;
 
   const activeCode =
     archTab === 'tree'
@@ -69,7 +69,7 @@ export const SettingsAndArchModal: React.FC<SettingsAndArchModalProps> = ({
   };
 
   const handleCopyApkCmd = () => {
-    navigator.clipboard.writeText(bubblewrapCmd).then(() => {
+    navigator.clipboard.writeText(capacitorCmd).then(() => {
       setCopiedApkCmd(true);
       setTimeout(() => setCopiedApkCmd(false), 1800);
     });
@@ -223,7 +223,7 @@ export const SettingsAndArchModal: React.FC<SettingsAndArchModalProps> = ({
 
           {section === 'apk' && (
             <div className="space-y-5">
-              {/* Direct 1-Tap Android WebAPK Install */}
+              {/* Direct 1-Tap Android WebAPK Install (No publishing / no payment method required) */}
               <div className="p-5 rounded-2xl bg-[#121212] border border-white/10 space-y-4">
                 <div className="flex items-start gap-3.5">
                   <img
@@ -233,10 +233,10 @@ export const SettingsAndArchModal: React.FC<SettingsAndArchModalProps> = ({
                   />
                   <div className="min-w-0">
                     <h3 className="text-base font-bold text-white">
-                      1. Instalar Sonora en Android (WebAPK nativo sin PC)
+                      1. Instalar en tu Android SIN publicar y SIN tarjeta
                     </h3>
                     <p className="text-xs text-zinc-400 mt-1 leading-relaxed">
-                      Sonora ya incluye Manifiesto PWA, Service Worker offline e iconos adaptables para instalarse en Android como aplicación independiente en pantalla completa, con icono propio y caché sin conexión.
+                      No necesitas publicar en Cloud Run ni agregar método de pago. Si abres esta URL directamente en <strong>Google Chrome de tu teléfono Android</strong> (usando tu misma cuenta de Google), Chrome te permite instalar Sonora como app nativa en pantalla completa.
                     </p>
                   </div>
                 </div>
@@ -259,13 +259,25 @@ export const SettingsAndArchModal: React.FC<SettingsAndArchModalProps> = ({
                     En iPhone o iPad: abre Sonora en <strong>Safari</strong>, toca el icono <strong>Compartir</strong> y elige <strong>Agregar a inicio</strong>.
                   </div>
                 ) : (
-                  <div className="p-3.5 rounded-xl bg-[#181818] border border-white/10 text-xs text-zinc-300 leading-relaxed">
-                    Abre esta misma URL en <strong>Google Chrome en tu teléfono Android</strong>, toca el menú <strong>⋮</strong> (arriba a la derecha) y pulsa <strong>“Instalar aplicación”</strong> o <strong>“Agregar a la pantalla principal”</strong>. Android instalará automáticamente el paquete WebAPK de Sonora.
+                  <div className="space-y-3">
+                    <div className="p-3.5 rounded-xl bg-[#181818] border border-white/10 text-xs text-zinc-300 leading-relaxed">
+                      1. Pulsa el botón verde abajo desde tu celular Android para abrir Sonora fuera del marco en Google Chrome.<br />
+                      2. Toca el menú <strong>⋮</strong> (arriba a la derecha) y pulsa <strong>“Instalar aplicación”</strong> o <strong>“Agregar a la pantalla principal”</strong>.
+                    </div>
+                    <a
+                      href={originUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="w-full sm:w-auto min-h-[44px] px-5 rounded-xl bg-[var(--sonora-accent)] hover:brightness-110 text-xs font-bold text-black inline-flex items-center justify-center gap-2 transition-all"
+                    >
+                      <ExternalLink className="w-4 h-4" />
+                      <span>Abrir Sonora en Chrome Android para instalar</span>
+                    </a>
                   </div>
                 )}
               </div>
 
-              {/* Generate Signed .apk File via TWA / PWABuilder / Bubblewrap */}
+              {/* Generate Real Standalone .apk File via Free GitHub Actions (Zero credit card, no publishing) */}
               <div className="p-5 rounded-2xl bg-[#121212] border border-white/10 space-y-4">
                 <div className="flex items-start gap-3">
                   <div className="w-10 h-10 rounded-xl bg-[#242424] flex items-center justify-center text-[var(--sonora-accent)] shrink-0">
@@ -273,38 +285,26 @@ export const SettingsAndArchModal: React.FC<SettingsAndArchModalProps> = ({
                   </div>
                   <div>
                     <h3 className="text-base font-bold text-white">
-                      2. Generar archivo .APK instalable firmado para compartir
+                      2. Crear archivo .APK real gratis (sin publicar y sin tarjeta)
                     </h3>
                     <p className="text-xs text-zinc-400 mt-1 leading-relaxed">
-                      Como este servidor en la nube no incluye compilador Android SDK/Gradle para generar binarios <span className="font-mono text-zinc-300">.apk</span> directamente, puedes empaquetar tu archivo <span className="font-mono text-zinc-300">.apk</span> firmado en 1 minuto usando la URL del manifiesto de tu app:
+                      Este servidor web no incluye Android SDK para compilar un binario <span className="font-mono text-zinc-300">.apk</span> aquí mismo, pero ya dejamos preparados <span className="font-mono text-zinc-300">capacitor.config.json</span> y el compilador automático en la nube gratuita de GitHub (<span className="font-mono text-zinc-300">.github/workflows/build-android-apk.yml</span>) que no pide tarjeta de pago:
                     </p>
                   </div>
                 </div>
 
                 <div className="p-3.5 rounded-xl bg-[#181818] border border-white/10 space-y-2">
-                  <p className="text-xs font-semibold text-white">Método rápido sin instalar herramientas (PWABuilder):</p>
-                  <ol className="text-xs text-zinc-300 space-y-1.5 list-decimal list-inside">
-                    <li>Publica/comparte la app o copia esta URL: <span className="font-mono text-zinc-200 select-all">{originUrl}</span></li>
-                    <li>
-                      Entra a{' '}
-                      <a
-                        href={`https://www.pwabuilder.com/reportcard?site=${encodeURIComponent(originUrl)}`}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="text-[var(--sonora-accent)] underline inline-flex items-center gap-1"
-                      >
-                        <span>pwabuilder.com</span>
-                        <ExternalLink className="w-3 h-3" />
-                      </a>{' '}
-                      y pega la URL.
-                    </li>
-                    <li>Haz clic en <strong>Package For Stores → Android → Generate</strong> y descarga el <span className="font-mono text-zinc-200">.apk</span> firmado listo para instalar en cualquier Android.</li>
+                  <p className="text-xs font-semibold text-white">Cómo obtener tu archivo .APK en 3 pasos gratis:</p>
+                  <ol className="text-xs text-zinc-300 space-y-1.5 list-decimal list-inside leading-relaxed">
+                    <li>Descarga el proyecto en ZIP o sincronízalo con una cuenta gratuita en <strong>GitHub</strong> (desde los botones de la barra superior de AI Studio — no requiere método de pago).</li>
+                    <li>En tu repositorio de GitHub, ve a la pestaña <strong>Actions → Build Sonora Android APK → Run workflow</strong>.</li>
+                    <li>En ~3 minutos descarga el archivo compilado <strong>sonora-android-apk</strong> (<span className="font-mono text-zinc-200">app-debug.apk</span>) e instálalo directamente en tu teléfono Android.</li>
                   </ol>
                 </div>
 
                 <div className="space-y-2">
                   <div className="flex items-center justify-between">
-                    <span className="text-xs font-semibold text-zinc-300">O compilar .APK por consola (Bubblewrap TWA):</span>
+                    <span className="text-xs font-semibold text-zinc-300">O compilar .APK en tu PC con Capacitor (si tienes Android Studio):</span>
                     <button
                       type="button"
                       onClick={handleCopyApkCmd}
@@ -315,7 +315,7 @@ export const SettingsAndArchModal: React.FC<SettingsAndArchModalProps> = ({
                     </button>
                   </div>
                   <pre className="p-3.5 rounded-xl bg-[#0D0D0D] border border-white/10 text-xs font-mono text-zinc-200 overflow-x-auto">
-                    <code>{bubblewrapCmd}</code>
+                    <code>{`npm install && npm run build\nnpm install @capacitor/core @capacitor/cli @capacitor/android\nnpx cap add android && npx cap sync android\ncd android && ./gradlew assembleDebug`}</code>
                   </pre>
                 </div>
 

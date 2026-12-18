@@ -112,6 +112,8 @@ export interface DownloadTask {
   speedBytesPerSec: number;
   errorMessage?: string;
   saveToDevice: boolean;
+  vaultFilename?: string;
+  downloadBlobUrl?: string;
   createdAt: number;
 }
 

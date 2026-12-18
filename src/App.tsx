@@ -121,7 +121,10 @@ export default function App() {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const ytContainerRef = useRef<HTMLDivElement | null>(null);
   const ytPlayerRef = useRef<YTPlayerInstance | null>(null);
+  const ytReadyRef = useRef<boolean>(false);
   const ytLoadedIdRef = useRef<string | null>(null);
+  const isPlayingRef = useRef<boolean>(isPlaying);
+  isPlayingRef.current = isPlaying;
   const hlsRef = useRef<Hls | null>(null);
   const abortControllersRef = useRef<Map<string, AbortController>>(new Map());
   const blobUrlCacheRef = useRef<Map<string, string>>(new Map());
@@ -275,9 +278,9 @@ export default function App() {
   const handleNext = useCallback(() => {
     if (queue.length === 0 || !currentTrack) return;
     if (repeat === 'one') {
-      if (isYoutubePlayback && ytPlayerRef.current) {
-        ytPlayerRef.current.seekTo(0, true);
-        ytPlayerRef.current.playVideo();
+      if (isYoutubePlayback && ytPlayerRef.current && ytReadyRef.current) {
+        if (typeof ytPlayerRef.current.seekTo === 'function') ytPlayerRef.current.seekTo(0, true);
+        if (typeof ytPlayerRef.current.playVideo === 'function') ytPlayerRef.current.playVideo();
       } else {
         const el = getActiveMediaElement();
         if (el) {
@@ -312,8 +315,8 @@ export default function App() {
   const handlePrev = useCallback(() => {
     if (queue.length === 0 || !currentTrack) return;
     if (currentTime > 3) {
-      if (isYoutubePlayback && ytPlayerRef.current) {
-        ytPlayerRef.current.seekTo(0, true);
+      if (isYoutubePlayback && ytPlayerRef.current && ytReadyRef.current) {
+        if (typeof ytPlayerRef.current.seekTo === 'function') ytPlayerRef.current.seekTo(0, true);
       } else {
         const el = getActiveMediaElement();
         if (el) el.currentTime = 0;
@@ -335,8 +338,8 @@ export default function App() {
 
   const handleSeek = useCallback(
     (seconds: number) => {
-      if (isYoutubePlayback && ytPlayerRef.current) {
-        ytPlayerRef.current.seekTo(seconds, true);
+      if (isYoutubePlayback && ytPlayerRef.current && ytReadyRef.current) {
+        if (typeof ytPlayerRef.current.seekTo === 'function') ytPlayerRef.current.seekTo(seconds, true);
         setCurrentTime(seconds);
         return;
       }
@@ -349,10 +352,13 @@ export default function App() {
     [isYoutubePlayback, getActiveMediaElement]
   );
 
+  const handleNextRef = useRef(handleNext);
+  handleNextRef.current = handleNext;
+
   // YouTube IFrame Player API controller
   useEffect(() => {
     if (!isYoutubePlayback || !currentTrack?.youtubeId) {
-      if (ytPlayerRef.current) {
+      if (ytPlayerRef.current && ytReadyRef.current && typeof ytPlayerRef.current.pauseVideo === 'function') {
         try {
           ytPlayerRef.current.pauseVideo();
         } catch {
@@ -367,11 +373,12 @@ export default function App() {
       if (!window.YT?.Player || !ytContainerRef.current) return;
 
       if (!ytPlayerRef.current) {
+        ytReadyRef.current = false;
         ytLoadedIdRef.current = ytId;
         ytPlayerRef.current = new window.YT.Player(ytContainerRef.current, {
           videoId: ytId,
           playerVars: {
-            autoplay: isPlaying ? 1 : 0,
+            autoplay: isPlayingRef.current ? 1 : 0,
             controls: 1,
             modestbranding: 1,
             rel: 0,
@@ -379,27 +386,41 @@ export default function App() {
           },
           events: {
             onReady: (ev) => {
-              if (isPlaying) ev.target.playVideo();
-              const dur = ev.target.getDuration();
+              ytReadyRef.current = true;
+              const desiredId = ytLoadedIdRef.current;
+              if (desiredId && desiredId !== ytId && typeof ev.target.loadVideoById === 'function') {
+                ev.target.loadVideoById(desiredId);
+              }
+              if (isPlayingRef.current && typeof ev.target.playVideo === 'function') {
+                ev.target.playVideo();
+              } else if (!isPlayingRef.current && typeof ev.target.pauseVideo === 'function') {
+                ev.target.pauseVideo();
+              }
+              const dur = typeof ev.target.getDuration === 'function' ? ev.target.getDuration() : 0;
               if (dur > 0) setDuration(dur);
             },
             onStateChange: (ev) => {
               // 0 = ended, 1 = playing, 2 = paused
               if (ev.data === 1) setIsPlaying(true);
               if (ev.data === 2) setIsPlaying(false);
-              if (ev.data === 0) handleNext();
+              if (ev.data === 0) handleNextRef.current();
             },
           },
         });
       } else {
-        if (ytLoadedIdRef.current !== ytId) {
+        const player = ytPlayerRef.current;
+        if (!ytReadyRef.current) {
           ytLoadedIdRef.current = ytId;
-          ytPlayerRef.current.loadVideoById(ytId);
+          return;
+        }
+        if (ytLoadedIdRef.current !== ytId && typeof player.loadVideoById === 'function') {
+          ytLoadedIdRef.current = ytId;
+          player.loadVideoById(ytId);
         }
         if (isPlaying) {
-          ytPlayerRef.current.playVideo();
+          if (typeof player.playVideo === 'function') player.playVideo();
         } else {
-          ytPlayerRef.current.pauseVideo();
+          if (typeof player.pauseVideo === 'function') player.pauseVideo();
         }
       }
     };
@@ -415,7 +436,7 @@ export default function App() {
         document.body.appendChild(script);
       }
     }
-  }, [isYoutubePlayback, currentTrack?.youtubeId, isPlaying, handleNext]);
+  }, [isYoutubePlayback, currentTrack?.youtubeId, isPlaying]);
 
   // Poll YouTube time & duration when active
   useEffect(() => {
@@ -698,7 +719,16 @@ export default function App() {
         const resp = await fetch(`/api/transcode-download?${params.toString()}`, {
           signal: controller.signal,
         });
-        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        if (!resp.ok) {
+          let errMsg = `HTTP ${resp.status}`;
+          try {
+            const errJson = (await resp.json()) as { error?: string };
+            if (errJson?.error) errMsg = errJson.error;
+          } catch {
+            // ignore non-json
+          }
+          throw new Error(errMsg);
+        }
 
         const total = Number(resp.headers.get('content-length')) || task.totalBytes || 3500000;
         const reader = resp.body?.getReader();
@@ -798,7 +828,15 @@ export default function App() {
         setDownloadTasks((prev) =>
           prev.map((t) =>
             t.id === task.id
-              ? { ...t, status: 'completed', progress: 100, downloadedBytes: blob.size, totalBytes: blob.size }
+              ? {
+                  ...t,
+                  status: 'completed',
+                  progress: 100,
+                  downloadedBytes: blob.size,
+                  totalBytes: blob.size,
+                  vaultFilename: vaultFileHeader || undefined,
+                  downloadBlobUrl: objectUrl,
+                }
               : t
           )
         );
@@ -811,6 +849,7 @@ export default function App() {
             ? `/api/vault/file/${encodeURIComponent(vaultFileHeader)}?download=1`
             : objectUrl;
           a.download = task.filename;
+          a.rel = 'noopener';
           document.body.appendChild(a);
           a.click();
           a.remove();
@@ -828,10 +867,14 @@ export default function App() {
         ]);
       } catch (err) {
         if ((err as Error)?.name === 'AbortError') return;
+        const message =
+          err instanceof Error && err.message
+            ? err.message
+            : 'Error al descargar o convertir. Pulsa reintentar.';
         setDownloadTasks((prev) =>
           prev.map((t) =>
             t.id === task.id
-              ? { ...t, status: 'error', errorMessage: 'Error al descargar o convertir. Pulsa reintentar.' }
+              ? { ...t, status: 'error', errorMessage: message }
               : t
           )
         );
@@ -921,7 +964,9 @@ export default function App() {
 
   const openDownloadForTrack = (track: MediaItem) => {
     const usableUrl =
-      [track.videoUrl, track.sourceUrl, track.audioUrl].find((u) => u && !u.startsWith('blob:')) || '';
+      [track.videoUrl, track.sourceUrl, track.audioUrl].find(
+        (u) => u && !u.startsWith('blob:') && !/youtube\.com\/|youtu\.be\//i.test(u)
+      ) || '';
     setDownloadTarget({
       mediaId: track.id,
       url: usableUrl,

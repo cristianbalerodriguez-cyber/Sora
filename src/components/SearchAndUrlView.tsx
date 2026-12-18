@@ -12,6 +12,11 @@ interface ProbeResult {
   filename: string;
   isHls: boolean;
   isVideo: boolean;
+  isYoutube?: boolean;
+  youtubeId?: string;
+  title?: string;
+  artist?: string;
+  coverUrl?: string;
   hlsVariants: Array<{ bandwidth?: number; resolution?: string; uri: string }>;
 }
 
@@ -422,9 +427,13 @@ export const SearchAndUrlView: React.FC<SearchAndUrlViewProps> = ({
         {probeResult && (
           <div className="p-4 rounded-xl bg-[#121212] border border-white/10 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div className="min-w-0">
-              <p className="text-sm font-bold text-white truncate">{probeResult.filename}</p>
+              <p className="text-sm font-bold text-white truncate">
+                {probeResult.title || probeResult.filename}
+              </p>
               <p className="text-xs text-zinc-400 mt-0.5 tabular-nums">
-                {probeResult.isVideo ? 'Video + Audio' : 'Audio'} · {probeResult.contentType}
+                {probeResult.isYoutube
+                  ? `YouTube Video · ${probeResult.artist || 'YouTube'}`
+                  : `${probeResult.isVideo ? 'Video + Audio' : 'Audio'} · ${probeResult.contentType}`}
                 {probeResult.contentLength
                   ? ` · ${(probeResult.contentLength / (1024 * 1024)).toFixed(2)} MB`
                   : ''}
@@ -435,6 +444,32 @@ export const SearchAndUrlView: React.FC<SearchAndUrlViewProps> = ({
               <button
                 type="button"
                 onClick={() => {
+                  if (probeResult.isYoutube && probeResult.youtubeId) {
+                    onAddExternalTrack(
+                      {
+                        id: `yt-${probeResult.youtubeId}`,
+                        title: probeResult.title || 'Video de YouTube',
+                        artist: probeResult.artist || 'YouTube',
+                        album: 'YouTube',
+                        year: new Date().getFullYear(),
+                        duration: 0,
+                        genre: 'YouTube',
+                        coverUrl: probeResult.coverUrl || COVER_SOLAR,
+                        accentColor: '#1DB954',
+                        audioUrl: '',
+                        youtubeId: probeResult.youtubeId,
+                        sourceApp: 'YouTube',
+                        hasVideo: true,
+                        format: '1080p HD / MP3 320k',
+                        isDownloaded: false,
+                        sourceUrl: probeResult.url,
+                        addedAt: Date.now(),
+                      },
+                      true,
+                      'video'
+                    );
+                    return;
+                  }
                   const proxied = `/api/proxy?url=${encodeURIComponent(probeResult.url)}`;
                   onAddExternalTrack(
                     {
@@ -469,14 +504,27 @@ export const SearchAndUrlView: React.FC<SearchAndUrlViewProps> = ({
               <button
                 type="button"
                 onClick={() =>
-                  onOpenDownload({
-                    url: probeResult.url,
-                    title: probeResult.filename.replace(/\.[^.]+$/, '') || 'Descarga directa',
-                    artist: new URL(probeResult.url).hostname,
-                    coverUrl: COVER_SOLAR,
-                    hasVideo: probeResult.isVideo,
-                    sizeBytes: probeResult.contentLength || undefined,
-                  })
+                  onOpenDownload(
+                    probeResult.isYoutube && probeResult.youtubeId
+                      ? {
+                          mediaId: `yt-${probeResult.youtubeId}`,
+                          url: '',
+                          youtubeId: probeResult.youtubeId,
+                          sourceApp: 'YouTube',
+                          title: probeResult.title || 'Video de YouTube',
+                          artist: probeResult.artist || 'YouTube',
+                          coverUrl: probeResult.coverUrl || COVER_SOLAR,
+                          hasVideo: true,
+                        }
+                      : {
+                          url: probeResult.url,
+                          title: probeResult.filename.replace(/\.[^.]+$/, '') || 'Descarga directa',
+                          artist: new URL(probeResult.url).hostname,
+                          coverUrl: COVER_SOLAR,
+                          hasVideo: probeResult.isVideo,
+                          sizeBytes: probeResult.contentLength || undefined,
+                        }
+                  )
                 }
                 className="min-h-[40px] px-4 rounded-xl bg-[var(--sonora-accent)] text-xs font-bold text-black flex items-center gap-1.5"
               >

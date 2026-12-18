@@ -888,14 +888,21 @@ async function startServer() {
         .replace(/[-|]+/g, ' ')
         .trim() || `${artist || ''} ${title || ''}`.trim();
 
-    const [studio, audius, archive, itunes] = await Promise.all([
+    let [studio, audius, archive, itunes] = await Promise.all([
       searchStudioFull(cleanQuery),
       searchAudius(cleanQuery),
       searchArchive(cleanQuery),
       searchItunes(cleanQuery),
     ]);
 
-    const fullTracks = [...studio, ...audius, ...archive];
+    let fullTracks = [...studio, ...audius, ...archive];
+    if (fullTracks.length === 0) {
+      const shortQuery = cleanQuery.split(/\s+/).slice(0, 3).join(' ');
+      if (shortQuery && shortQuery !== cleanQuery) {
+        const [s2, a2] = await Promise.all([searchStudioFull(shortQuery), searchAudius(shortQuery)]);
+        fullTracks = [...s2, ...a2];
+      }
+    }
     const alternatives = (fullTracks.length > 0 ? fullTracks : itunes).slice(0, 10);
     res.json({
       directYoutube: false,
@@ -1114,6 +1121,9 @@ async function startServer() {
           /\.(mp3|m4a|wav|flac|ogg|opus)(\?|$)/i.test(inputUrl);
 
         const isAudioOnlySource = hasAudioOnlyHint ? true : !(await probeHasVideoStream(inputUrl));
+        const uaArgs = inputUrl.startsWith('http://127.0.0.1')
+          ? []
+          : ['-user_agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'];
 
         if (isAudioOnlySource) {
           if (coverInput) {
@@ -1121,7 +1131,7 @@ async function startServer() {
           } else {
             args.push('-f', 'lavfi', '-i', 'color=c=#121212:s=1280x720:r=2');
           }
-          args.push('-i', inputUrl);
+          args.push(...uaArgs, '-i', inputUrl);
           const targetH = Math.min(1080, Math.max(360, Math.floor((Number(resolutionRaw) || 1080) / 2) * 2));
           args.push(
             '-map', '0:v:0',
@@ -1142,6 +1152,7 @@ async function startServer() {
         } else {
           const maxH = Math.min(1080, Math.max(360, Math.floor((Number(resolutionRaw) || 1080) / 2) * 2));
           args.push(
+            ...uaArgs,
             '-i', inputUrl,
             '-vf', `scale=-2:'min(${maxH},trunc(ih/2)*2)',format=yuv420p`,
             '-c:v', 'libx264',
@@ -1155,7 +1166,10 @@ async function startServer() {
           );
         }
       } else {
-        args.push('-i', inputUrl);
+        const uaArgs = inputUrl.startsWith('http://127.0.0.1')
+          ? []
+          : ['-user_agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'];
+        args.push(...uaArgs, '-i', inputUrl);
         const kbps = ['128', '192', '256', '320'].includes(bitrateRaw) ? `${bitrateRaw}k` : '320k';
 
         if (format === 'OPUS') {
@@ -1316,6 +1330,47 @@ npx @bubblewrap/cli build
         return;
       }
       const parsed = await validateExternalUrl(url.trim());
+
+      // Detect YouTube links pasted directly so users can play/download them seamlessly
+      const host = parsed.hostname.toLowerCase();
+      if (host.includes('youtube.com') || host === 'youtu.be') {
+        const ytId =
+          host === 'youtu.be'
+            ? parsed.pathname.replace(/^\//, '').split('/')[0]
+            : parsed.searchParams.get('v') ||
+              parsed.pathname.match(/\/(?:shorts|embed|live)\/([^/?]+)/)?.[1] ||
+              '';
+        if (ytId) {
+          let ytTitle = 'Video de YouTube';
+          let ytArtist = 'YouTube';
+          let ytCover = `https://i.ytimg.com/vi/${ytId}/hqdefault.jpg`;
+          try {
+            const info = await yts(ytId);
+            const first = info?.videos?.[0];
+            if (first?.title) ytTitle = first.title;
+            if (first?.author?.name) ytArtist = first.author.name;
+            if (first?.thumbnail) ytCover = first.thumbnail;
+          } catch {
+            // fallback to defaults
+          }
+          res.json({
+            url: parsed.toString(),
+            contentType: 'video/youtube',
+            contentLength: null,
+            filename: `${ytTitle.replace(/[^a-zA-Z0-9_-]+/g, '_')}.mp4`,
+            isHls: false,
+            isVideo: true,
+            isYoutube: true,
+            youtubeId: ytId,
+            title: ytTitle,
+            artist: ytArtist,
+            coverUrl: ytCover,
+            hlsVariants: [],
+          });
+          return;
+        }
+      }
+
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), 9000);
 

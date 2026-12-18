@@ -311,10 +311,26 @@ export const DownloadsView: React.FC<DownloadsViewProps> = ({
                         </button>
                       )}
                       {isDone ? (
-                        <span className="inline-flex items-center gap-1 text-xs font-semibold text-[var(--sonora-accent)] px-2">
-                          <CheckCircle2 className="w-4 h-4" />
-                          <span>Guardada</span>
-                        </span>
+                        <div className="flex items-center gap-1.5">
+                          {(task.vaultFilename || task.downloadBlobUrl) && (
+                            <a
+                              href={
+                                task.vaultFilename
+                                  ? `/api/vault/file/${encodeURIComponent(task.vaultFilename)}?download=1`
+                                  : task.downloadBlobUrl
+                              }
+                              download={task.filename}
+                              className="min-h-[36px] px-3 rounded-lg bg-[var(--sonora-accent)] hover:brightness-110 text-xs font-bold text-black inline-flex items-center gap-1.5 whitespace-nowrap"
+                            >
+                              <Download className="w-3.5 h-3.5" />
+                              <span>Guardar {task.formatLabel}</span>
+                            </a>
+                          )}
+                          <span className="hidden sm:inline-flex items-center gap-1 text-xs font-semibold text-[var(--sonora-accent)] px-1.5">
+                            <CheckCircle2 className="w-4 h-4" />
+                            <span>Lista</span>
+                          </span>
+                        </div>
                       ) : (
                         <button
                           type="button"
@@ -345,14 +361,16 @@ export const DownloadsView: React.FC<DownloadsViewProps> = ({
                           : isPaused
                             ? 'En pausa'
                             : isDone
-                              ? 'En Archivo Especial Sonora'
-                              : `${formatBytes(task.downloadedBytes)} / ${formatBytes(task.totalBytes)}`}
+                              ? 'Lista offline · Toca Guardar si no inició automáticamente'
+                              : task.downloadedBytes === 0
+                                ? `Convirtiendo ${task.mode === 'video' ? 'Video MP4' : task.formatLabel} con FFmpeg...`
+                                : `${formatBytes(task.downloadedBytes)} / ${formatBytes(task.totalBytes)}`}
                       </span>
                       <span>
                         {isRunning && task.speedBytesPerSec > 0
                           ? `${formatBytes(task.speedBytesPerSec)}/s · `
                           : ''}
-                        {Math.round(task.progress)}%
+                        {isRunning && task.downloadedBytes === 0 ? 'Procesando' : `${Math.round(task.progress)}%`}
                       </span>
                     </div>
                   </div>

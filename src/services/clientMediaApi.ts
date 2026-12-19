@@ -17,11 +17,37 @@ export function isPreviewUrl(url?: string | null): boolean {
     lower.includes('audio-ssl.itunes.apple.com') ||
     lower.includes('video-ssl.itunes.apple.com') ||
     lower.includes('itunes.apple.com/itunes-assets') ||
-    lower.includes('mzstatic.com') && lower.includes('preview') ||
+    (lower.includes('mzstatic.com') && lower.includes('preview')) ||
     lower.includes('cdns-preview') ||
     lower.includes('dzcdn.net/stream') ||
     lower.includes('p.scdn.co/mp3-preview')
   );
+}
+
+const NON_ORIGINAL_NOISE_RE =
+  /\b(karaoke|instrumental|ringtone|tono de llamada|sped\s*up|slowed|reverb|8d\s*audio|8d|tribute\s*to|in\s*the\s*style\s*of|lullaby|parody|parodia|sound\s*effect|snippet|preview|teaser|short\s*edit|ultra\s*gaming|zzang)\b/i;
+
+export function isNonOriginalTrack(title: string, query?: string): boolean {
+  const t = (title || '').toLowerCase();
+  const q = (query || '').toLowerCase();
+  const match = NON_ORIGINAL_NOISE_RE.exec(t);
+  if (!match) return false;
+  // Allow only if the user explicitly searched that keyword
+  return !q.includes(match[0].toLowerCase().trim());
+}
+
+/**
+ * Strictly excludes any 30-second preview, short clip (<= 35s), or non-original junk track.
+ */
+export function isStrictFullOriginal(
+  item: { duration?: number; isFullTrack?: boolean; audioStreamUrl?: string; videoStreamUrl?: string; title?: string },
+  query?: string
+): boolean {
+  if (item.isFullTrack === false) return false;
+  if (isPreviewUrl(item.audioStreamUrl) || isPreviewUrl(item.videoStreamUrl)) return false;
+  if (item.duration && item.duration > 0 && item.duration <= 35) return false;
+  if (item.title && isNonOriginalTrack(item.title, query)) return false;
+  return true;
 }
 
 let backendAvailableCache: boolean | null = null;
@@ -111,8 +137,8 @@ async function searchStudioFullClient(q: string): Promise<MultiSourceResult[]> {
     (async () => {
       try {
         const resp = await fetchWithTimeout(
-          `https://jiosaavn-api-privatecvc2.vercel.app/search/songs?query=${encodeURIComponent(q)}&limit=10`,
-          {},
+          `https://jiosaavn-api-privatecvc2.vercel.app/search/songs?query=${encodeURIComponent(q)}&limit=15`,
+          { credentials: 'omit' },
           7500
         );
         if (!resp.ok) return;
@@ -156,8 +182,8 @@ async function searchStudioFullClient(q: string): Promise<MultiSourceResult[]> {
     (async () => {
       try {
         const resp = await fetchWithTimeout(
-          `https://saavn.sumit.co/api/search/songs?query=${encodeURIComponent(q)}&limit=10`,
-          {},
+          `https://saavn.sumit.co/api/search/songs?query=${encodeURIComponent(q)}&limit=15`,
+          { credentials: 'omit' },
           7500
         );
         if (!resp.ok) return;
@@ -489,14 +515,17 @@ export async function searchMusicMultiSource(
   if (s === 'all' || s === 'youtube') tasks.push(searchYoutubeViaPipedClient(clean));
   if (s === 'all' || s === 'audius') tasks.push(searchAudiusClient(clean));
   if (s === 'all' || s === 'archive') tasks.push(searchArchiveClient(clean));
-  if (s === 'all' || s === 'itunes' || s === 'apple' || s === 'deezer') tasks.push(searchItunesClient(clean));
+  // Never include 30-second Apple Music / Deezer preview clips in search results!
 
   const batches = await Promise.all(tasks);
-  const combined = batches.flat();
+  const combined = batches
+    .flat()
+    .filter((item) => isStrictFullOriginal(item, clean));
   combined.sort((a, b) => {
-    if (a.isFullTrack !== b.isFullTrack) return a.isFullTrack ? -1 : 1;
     if (a.sourceApp === 'Estudio 320k' && b.sourceApp !== 'Estudio 320k') return -1;
     if (b.sourceApp === 'Estudio 320k' && a.sourceApp !== 'Estudio 320k') return 1;
+    if (a.sourceApp === 'YouTube' && b.sourceApp !== 'YouTube') return -1;
+    if (b.sourceApp === 'YouTube' && a.sourceApp !== 'YouTube') return 1;
     return 0;
   });
   return combined;
@@ -529,13 +558,41 @@ function cleanTrackQuery(title: string, artist: string): string {
   return cleanedTitle || cleanedArtist;
 }
 
+function countWordMatches(item: MultiSourceResult, targetTitle: string, targetArtist: string): number {
+  const hay = `${item.title} ${item.artist}`
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+  const normalizeWords = (s: string) =>
+    s
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase()
+      .split(/[^a-z0-9]+/)
+      .filter((w) => w.length >= 2 && !['the', 'and', 'feat', 'ft', 'de', 'la', 'el', 'official', 'video', 'audio', 'music'].includes(w));
+  const titleWords = normalizeWords(targetTitle);
+  const artistWords = normalizeWords(targetArtist);
+  let matches = 0;
+  for (const w of titleWords) {
+    if (hay.includes(w)) matches += 2;
+  }
+  for (const w of artistWords) {
+    if (hay.includes(w)) matches += 1;
+  }
+  return matches;
+}
+
 function scoreCandidate(
   item: MultiSourceResult,
   targetTitle: string,
   targetArtist: string,
   expectedDuration?: number
 ): number {
-  let score = 0;
+  const matchWeight = countWordMatches(item, targetTitle, targetArtist);
+  // Strongly reject completely unrelated songs so they never hijack a download
+  if (matchWeight === 0) return -200;
+
+  let score = matchWeight * 16;
   if (item.isFullTrack) score += 100;
   if (item.sourceApp === 'Estudio 320k') score += 35;
   if (item.sourceApp === 'YouTube') score += 25;
@@ -543,23 +600,6 @@ function scoreCandidate(
   if (item.sourceApp === 'Internet Archive') score += 10;
 
   const tLower = item.title.toLowerCase();
-  const aLower = item.artist.toLowerCase();
-  const wantTitleWords = targetTitle
-    .toLowerCase()
-    .split(/[^a-z0-9áéíóúñ]+/)
-    .filter((w) => w.length >= 2);
-  const wantArtistWords = targetArtist
-    .toLowerCase()
-    .split(/[^a-z0-9áéíóúñ]+/)
-    .filter((w) => w.length >= 2);
-
-  for (const w of wantTitleWords) {
-    if (tLower.includes(w)) score += 12;
-  }
-  for (const w of wantArtistWords) {
-    if (aLower.includes(w) || tLower.includes(w)) score += 10;
-  }
-
   // Strongly penalize short previews or wildly wrong lengths
   if (item.duration > 0 && item.duration <= 45) score -= 90;
   if (expectedDuration && expectedDuration > 60 && item.duration > 0) {
@@ -641,18 +681,20 @@ export async function resolveYoutubeSmart(
   }
 
   // 3. Fallback: search FULL-LENGTH Studio 320k (two mirrors), YouTube, Audius & Internet Archive
+  // Strictly NEVER fall back to 30-second previews!
   const fullQuery = cleanTrackQuery(title, artist);
   const titleOnlyQuery = cleanTrackQuery(title, '');
 
-  const [studio, ytSearch, audius, archive, itunes] = await Promise.all([
+  const [studio, ytSearch, audius, archive] = await Promise.all([
     searchStudioFullClient(fullQuery),
     searchYoutubeViaPipedClient(fullQuery),
     searchAudiusClient(fullQuery),
     searchArchiveClient(fullQuery),
-    searchItunesClient(fullQuery),
   ]);
 
-  let fullTracks = [...studio, ...ytSearch, ...audius, ...archive];
+  let fullTracks = [...studio, ...ytSearch, ...audius, ...archive].filter((item) =>
+    isStrictFullOriginal(item, fullQuery)
+  );
   if (fullTracks.length === 0 && titleOnlyQuery && titleOnlyQuery !== fullQuery) {
     const [s2, y2, a2, ar2] = await Promise.all([
       searchStudioFullClient(titleOnlyQuery),
@@ -660,19 +702,20 @@ export async function resolveYoutubeSmart(
       searchAudiusClient(titleOnlyQuery),
       searchArchiveClient(titleOnlyQuery),
     ]);
-    fullTracks = [...s2, ...y2, ...a2, ...ar2];
+    fullTracks = [...s2, ...y2, ...a2, ...ar2].filter((item) =>
+      isStrictFullOriginal(item, titleOnlyQuery)
+    );
   }
 
-  // Score best full tracks first
+  // Score best full original tracks first
   fullTracks.sort((a, b) => scoreCandidate(b, title, artist) - scoreCandidate(a, title, artist));
 
-  // If the best full match is a YouTube result inside APK, try resolving it directly too!
-  const alternatives = (fullTracks.length > 0 ? fullTracks : itunes).slice(0, 12);
+  const alternatives = fullTracks.slice(0, 12);
   return {
     directYoutube: false,
     audioUrl: null,
     videoUrl: null,
-    isFullTrack: alternatives.some((a) => a.isFullTrack),
+    isFullTrack: alternatives.length > 0,
     alternatives,
   };
 }
@@ -826,9 +869,13 @@ export async function resolveFullMediaForTrack(opts: {
     }
   }
 
-  // Audio mode (or fallback if no full video found): check direct Studio 320k / Audius / Archive first
+  // Audio mode (or fallback if no full video found): check relevant direct Studio 320k / Audius / Archive first
   const directAudioCandidates = pool.filter(
-    (c) => c.isFullTrack && c.audioStreamUrl && !isPreviewUrl(c.audioStreamUrl)
+    (c) =>
+      c.isFullTrack &&
+      c.audioStreamUrl &&
+      !isPreviewUrl(c.audioStreamUrl) &&
+      countWordMatches(c, title, artist) >= 2
   );
   if (directAudioCandidates.length > 0) {
     const best = directAudioCandidates[0];
@@ -841,8 +888,8 @@ export async function resolveFullMediaForTrack(opts: {
     };
   }
 
-  // Next, try resolving top 3 YouTube matches natively on the phone!
-  for (const ytCand of pool.filter((c) => c.youtubeId).slice(0, 3)) {
+  // Next, try resolving top 4 relevant YouTube matches natively on the phone!
+  for (const ytCand of pool.filter((c) => c.youtubeId && countWordMatches(c, title, artist) > 0).slice(0, 4)) {
     const res = await nativeResolveYoutube(ytCand.youtubeId!);
     const picked = mode === 'video' ? res?.videoUrl || res?.audioUrl : res?.audioUrl || res?.videoUrl;
     if (picked) {
@@ -857,12 +904,28 @@ export async function resolveFullMediaForTrack(opts: {
     }
   }
 
-  // Last resort: return original sourceUrl (marked honestly as preview if it's a preview URL)
+  // If no exact word match existed on direct audio, fall back to any full track match before giving up
+  const anyFull = pool.find((c) => c.isFullTrack && c.audioStreamUrl && !isPreviewUrl(c.audioStreamUrl) && countWordMatches(c, title, artist) > 0);
+  if (anyFull?.audioStreamUrl) {
+    return {
+      url: anyFull.audioStreamUrl,
+      isFullTrack: true,
+      resolvedSource: anyFull.sourceApp,
+      duration: anyFull.duration,
+      alternatives: pool.slice(0, 10),
+    };
+  }
+
+  // Strictly never return a 30-second preview URL as fallback!
+  const safeOriginal =
+    sourceUrl && !isPreviewUrl(sourceUrl) && (!expectedDuration || expectedDuration > 35)
+      ? sourceUrl
+      : '';
   return {
-    url: sourceUrl || '',
-    isFullTrack: Boolean(sourceUrl) && !isPreviewUrl(sourceUrl),
+    url: safeOriginal,
+    isFullTrack: Boolean(safeOriginal),
     resolvedSource: undefined,
-    alternatives: pool.slice(0, 10),
+    alternatives: pool.filter((item) => isStrictFullOriginal(item, fullQuery)).slice(0, 10),
   };
 }
 

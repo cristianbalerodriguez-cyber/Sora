@@ -1138,9 +1138,9 @@ jobs:
               private String pickUserAgent(String url, String preferredUa) {
                   if (preferredUa != null && !preferredUa.trim().isEmpty()) return preferredUa.trim();
                   if (url != null && url.contains("googlevideo.com")) {
-                      return "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
+                      return "com.google.android.apps.youtube.vr.oculus/1.62.27 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
                   }
-                  return "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/124.0.0.0 Mobile Safari/537.36";
+                  return "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/128.0.0.0 Mobile Safari/537.36";
               }
 
               private HttpURLConnection openFollowingRedirects(String initialUrl, int maxHops, String preferredUa, long rangeStart, long rangeEnd) throws Exception {
@@ -1148,11 +1148,15 @@ jobs:
                   for (int hop = 0; hop < maxHops; hop++) {
                       HttpURLConnection conn = (HttpURLConnection) new URL(current).openConnection();
                       conn.setInstanceFollowRedirects(false);
+                      conn.setUseCaches(false);
                       conn.setConnectTimeout(15000);
                       conn.setReadTimeout(45000);
                       conn.setRequestProperty("User-Agent", pickUserAgent(current, preferredUa));
                       conn.setRequestProperty("Accept", "*/*");
                       conn.setRequestProperty("Accept-Encoding", "identity");
+                      conn.setRequestProperty("Cache-Control", "no-cache");
+                      conn.setRequestProperty("Pragma", "no-cache");
+                      // Zero cookies: ensure no tracking/bot cookies ever interfere with full media downloads
                       if (rangeStart >= 0) {
                           String rangeVal = rangeEnd >= rangeStart
                               ? "bytes=" + rangeStart + "-" + rangeEnd
@@ -1381,7 +1385,7 @@ jobs:
                           }
                           if (totalBytes <= 0) totalBytes = downloaded;
                       } else {
-                          // Direct stream with automatic Range resume retry if connection drops early
+                          // Direct stream with automatic Range resume retry (up to 10 attempts) if connection drops early
                           int resumeAttempts = 0;
                           while (true) {
                               if (canceled.get()) throw new Exception("CANCELED");
@@ -1421,18 +1425,18 @@ jobs:
                                   }
                               } catch (Exception netErr) {
                                   if ("CANCELED".equals(netErr.getMessage())) throw netErr;
-                                  if (downloaded == 0 || resumeAttempts >= 5) throw netErr;
+                                  if (downloaded == 0 || resumeAttempts >= 10) throw netErr;
                                   resumeAttempts++;
-                                  try { Thread.sleep(500L * resumeAttempts); } catch (InterruptedException ignored) {}
+                                  try { Thread.sleep(Math.min(2000L, 400L * resumeAttempts)); } catch (InterruptedException ignored) {}
                                   continue;
                               } finally {
                                   if (conn != null) try { conn.disconnect(); } catch (Exception ignored) {}
                               }
-                              if (serverIgnoredRange || totalBytes <= 0 || downloaded >= totalBytes || resumeAttempts >= 5) {
+                              if (serverIgnoredRange || totalBytes <= 0 || downloaded >= totalBytes || resumeAttempts >= 10) {
                                   break;
                               }
                               resumeAttempts++;
-                              try { Thread.sleep(400L * resumeAttempts); } catch (InterruptedException ignored) {}
+                              try { Thread.sleep(Math.min(2000L, 350L * resumeAttempts)); } catch (InterruptedException ignored) {}
                           }
                           if (totalBytes <= 0) totalBytes = downloaded;
                       }
@@ -1680,11 +1684,12 @@ jobs:
                   if (videoId == null || videoId.isEmpty()) { call.reject("videoId vacío"); return; }
                   executor.execute(() -> {
                       String[][] clients = new String[][] {
+                          { "ANDROID_VR", "1.62.27", "com.google.android.apps.youtube.vr.oculus/1.62.27 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip", "28", "Android", "12L" },
+                          { "IOS", "20.10.4", "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)", "5", "iOS", "18.3.2.22D82" },
                           { "ANDROID_VR", "1.60.19", "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip", "28", "Android", "12L" },
-                          { "IOS", "19.29.1", "com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X)", "5", "iOS", "17.5.1.21F90" },
-                          { "ANDROID_MUSIC", "7.21.50", "com.google.android.apps.youtube.music/7.21.50 (Linux; U; Android 14)", "21", "Android", "14" },
-                          { "MWEB", "2.20241114.01.00", "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1", "2", "iOS", "17.5" },
-                          { "ANDROID", "19.45.4", "com.google.android.youtube/19.45.4 (Linux; U; Android 14)", "3", "Android", "14" },
+                          { "ANDROID_MUSIC", "8.10.52", "com.google.android.apps.youtube.music/8.10.52 (Linux; U; Android 14)", "21", "Android", "14" },
+                          { "MWEB", "2.20250301.00.00", "Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1", "2", "iOS", "18.3" },
+                          { "ANDROID", "20.10.38", "com.google.android.youtube/20.10.38 (Linux; U; Android 14)", "3", "Android", "14" },
                           { "TVHTML5_SIMPLY_EMBEDDED_PLAYER", "2.0", "Mozilla/5.0 (SMART-TV; Linux; Tizen 6.0) AppleWebKit/538.1", "85", "Tizen", "6.0" },
                           { "ANDROID_TESTSUITE", "1.9", "com.google.android.youtube/1.9", "30", "Android", "13" }
                       };
@@ -1955,7 +1960,11 @@ jobs:
                           settings.setCacheMode(WebSettings.LOAD_DEFAULT);
                           if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
                               settings.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
-                              CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true);
+                              CookieManager cm = CookieManager.getInstance();
+                              cm.removeAllCookies(null);
+                              cm.flush();
+                              cm.setAcceptCookie(false);
+                              cm.setAcceptThirdPartyCookies(webView, false);
                           }
                       }
                   } catch (Exception ignored) {}

@@ -1086,7 +1086,18 @@ async function startServer() {
     res.end(wav);
   });
 
-  // Unified Multi-App Music & Video Search (YouTube, Audius, Apple Music, Deezer, Internet Archive)
+  const NON_ORIGINAL_NOISE_RE =
+    /\b(karaoke|instrumental|ringtone|tono de llamada|sped\s*up|slowed|reverb|8d\s*audio|tribute\s*to|in\s*the\s*style\s*of|lullaby|parody|parodia|sound\s*effect|snippet|preview|teaser|short\s*edit|ultra\s*gaming|zzang)\b/i;
+
+  function isOriginalFullResult(item: MultiSourceResult, query: string): boolean {
+    if (!item.isFullTrack) return false;
+    if (item.duration > 0 && item.duration <= 35) return false;
+    const m = NON_ORIGINAL_NOISE_RE.exec(item.title || '');
+    if (m && !query.toLowerCase().includes(m[0].toLowerCase().trim())) return false;
+    return true;
+  }
+
+  // Unified Multi-App Music & Video Search (Strictly full-length original songs & videos, NO 30s previews!)
   app.get('/api/search-music', async (req, res) => {
     const q = String(req.query.q || '').trim();
     const source = String(req.query.source || 'all').toLowerCase();
@@ -1099,17 +1110,17 @@ async function startServer() {
     if (source === 'all' || source === 'studio') tasks.push(searchStudioFull(q));
     if (source === 'all' || source === 'youtube') tasks.push(searchYoutube(q));
     if (source === 'all' || source === 'audius') tasks.push(searchAudius(q));
-    if (source === 'all' || source === 'itunes' || source === 'apple') tasks.push(searchItunes(q));
-    if (source === 'all' || source === 'deezer') tasks.push(searchDeezer(q));
     if (source === 'all' || source === 'archive') tasks.push(searchArchive(q));
+    // Apple Music / Deezer 30-second previews are strictly excluded!
 
     const batches = await Promise.all(tasks);
-    const combined = batches.flat();
+    const combined = batches.flat().filter((item) => isOriginalFullResult(item, q));
     // Promote full-length studio 320k & YouTube versions first
     combined.sort((a, b) => {
-      if (a.isFullTrack !== b.isFullTrack) return a.isFullTrack ? -1 : 1;
       if (a.sourceApp === 'Estudio 320k' && b.sourceApp !== 'Estudio 320k') return -1;
       if (b.sourceApp === 'Estudio 320k' && a.sourceApp !== 'Estudio 320k') return 1;
+      if (a.sourceApp === 'YouTube' && b.sourceApp !== 'YouTube') return -1;
+      if (b.sourceApp === 'YouTube' && a.sourceApp !== 'YouTube') return 1;
       return 0;
     });
     res.json({ results: combined });
@@ -1175,22 +1186,21 @@ async function startServer() {
         .replace(/[-|]+/g, ' ')
         .trim() || `${artist || ''} ${title || ''}`.trim();
 
-    const [studio, audius, archive, itunes] = await Promise.all([
+    const [studio, audius, archive] = await Promise.all([
       searchStudioFull(cleanQuery),
       searchAudius(cleanQuery),
       searchArchive(cleanQuery),
-      searchItunes(cleanQuery),
     ]);
 
-    let fullTracks = [...studio, ...audius, ...archive];
+    let fullTracks = [...studio, ...audius, ...archive].filter((item) => isOriginalFullResult(item, cleanQuery));
     if (fullTracks.length === 0) {
       const shortQuery = cleanQuery.split(/\s+/).slice(0, 3).join(' ');
       if (shortQuery && shortQuery !== cleanQuery) {
         const [s2, a2] = await Promise.all([searchStudioFull(shortQuery), searchAudius(shortQuery)]);
-        fullTracks = [...s2, ...a2];
+        fullTracks = [...s2, ...a2].filter((item) => isOriginalFullResult(item, shortQuery));
       }
     }
-    const alternatives = (fullTracks.length > 0 ? fullTracks : itunes).slice(0, 12);
+    const alternatives = fullTracks.slice(0, 12);
     res.json({
       directYoutube: false,
       alternatives,

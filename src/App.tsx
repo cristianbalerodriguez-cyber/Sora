@@ -73,7 +73,7 @@ import {
 } from './services/nativeAndroid';
 import { COVER_MIDNIGHT } from './data/catalog';
 import { HOME_BG_PRESETS, HomeView } from './components/HomeView';
-import { SearchAndUrlView } from './components/SearchAndUrlView';
+import { SearchAndUrlView, SearchPanelMode } from './components/SearchAndUrlView';
 import { LibraryView } from './components/LibraryView';
 import { DownloadsView } from './components/DownloadsView';
 import { MiniPlayer } from './components/MiniPlayer';
@@ -150,7 +150,9 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsInitialSection, setSettingsInitialSection] = useState<'settings' | 'apk' | 'architecture'>('settings');
   const [searchOverlayOpen, setSearchOverlayOpen] = useState(false);
-  const [searchInitialMode, setSearchInitialMode] = useState<'search' | 'ai' | 'mix' | 'url'>('search');
+  const [searchInitialMode, setSearchInitialMode] = useState<SearchPanelMode>('search');
+  const [searchInitialQuery, setSearchInitialQuery] = useState<string>('');
+  const [searchInitialQueryToken, setSearchInitialQueryToken] = useState<number>(0);
   const [downloadTarget, setDownloadTarget] = useState<DownloadSheetTarget | null>(null);
   const [editingTrack, setEditingTrack] = useState<MediaItem | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
@@ -1119,29 +1121,54 @@ export default function App() {
             expectedDuration: task.expectedDuration,
           });
 
-          if (resolved.url && (resolved.isFullTrack || !rawSource || isYtLink)) {
+          if (resolved.url && resolved.isFullTrack && !isPreviewUrl(resolved.url)) {
             rawSource = resolved.url;
             if (resolved.userAgent) effectiveUa = resolved.userAgent;
-          } else if (!rawSource || isYtLink) {
+          } else {
             throw new Error(
-              'No se encontró un enlace completo descargable para este título. Prueba buscarlo en YouTube o Estudio 320k.'
+              'Se omitió el clip de 30 segundos. No se encontró una versión completa disponible para este título.'
             );
           }
         }
 
         // Inside standalone Android APK: use native MediaStore streaming downloader
-        // (supports MP3/M4A/Opus/MP4/HLS of ANY size with Range resume + chunked YouTube blocks!)
+        // (supports MP3/M4A/Opus/MP4/HLS of ANY size with Range resume + chunked YouTube blocks + zero cookies!)
         if (!useBackend && hasNativeDownloader() && /^https?:\/\//i.test(rawSource)) {
+          const lowerSrc = rawSource.toLowerCase();
+          const isMp4Audio =
+            task.mode === 'audio' &&
+            (lowerSrc.includes('saavncdn.com') ||
+              lowerSrc.includes('mime=audio%2fmp4') ||
+              lowerSrc.includes('mime=audio/mp4') ||
+              lowerSrc.includes('.m4a') ||
+              lowerSrc.includes('.mp4'));
+          const isWebmAudio =
+            task.mode === 'audio' &&
+            (lowerSrc.includes('mime=audio%2fwebm') ||
+              lowerSrc.includes('mime=audio/webm') ||
+              lowerSrc.includes('.webm'));
           const guessMime =
             task.mode === 'video'
               ? 'video/mp4'
-              : rawSource.includes('.mp3')
-                ? 'audio/mpeg'
-                : 'audio/mp4';
+              : isMp4Audio
+                ? 'audio/mp4'
+                : isWebmAudio
+                  ? 'audio/webm'
+                  : 'audio/mpeg';
+          const baseName = task.filename.replace(/\.[a-z0-9]{2,5}$/i, '') || 'sonora_track';
+          const realFilename =
+            task.mode === 'video'
+              ? `${baseName}.mp4`
+              : isMp4Audio
+                ? `${baseName}.m4a`
+                : isWebmAudio
+                  ? `${baseName}.webm`
+                  : task.filename;
+
           const result = await nativeDownloadFile({
             taskId: task.id,
             url: rawSource,
-            filename: task.filename,
+            filename: realFilename,
             title: task.title,
             artist: task.artist,
             mode: task.mode,
@@ -1178,9 +1205,14 @@ export default function App() {
 
           resp = await fetch(`/api/transcode-download?${params.toString()}`, {
             signal: controller.signal,
+            credentials: 'omit',
           });
         } else {
-          resp = await fetch(rawSource, { signal: controller.signal });
+          resp = await fetch(rawSource, {
+            signal: controller.signal,
+            credentials: 'omit',
+            cache: 'no-store',
+          });
         }
 
         if (!resp.ok) {
@@ -1505,10 +1537,39 @@ export default function App() {
     { id: 'downloads', label: 'Descargas', icon: Download },
   ];
 
-  const openSearchOverlay = (mode: 'search' | 'ai' | 'mix' | 'url' = 'search') => {
+  const openSearchOverlay = (mode: SearchPanelMode = 'search', initialQ = '') => {
     setSearchInitialMode(mode);
+    if (initialQ) {
+      setSearchInitialQuery(initialQ);
+      setSearchInitialQueryToken((n) => n + 1);
+    } else {
+      setSearchInitialQuery('');
+    }
     setSearchOverlayOpen(true);
   };
+
+  const handlePlayQueue = useCallback(
+    (queueTracks: MediaItem[], startIndex = 0, label?: string) => {
+      if (queueTracks.length === 0) return;
+      const safeIdx = Math.max(0, Math.min(startIndex, queueTracks.length - 1));
+      const starter = queueTracks[safeIdx];
+      hasUserPlayedRef.current = true;
+      sonoraDsp.resume();
+      setTracks((prev) => {
+        const existingIds = new Set(prev.map((t) => t.id));
+        const additions = queueTracks.filter((t) => !existingIds.has(t.id));
+        return additions.length > 0 ? [...additions, ...prev] : prev;
+      });
+      setQueue(queueTracks);
+      setCurrentTrackId(starter.id);
+      setPlayerMode('audio');
+      setCurrentTime(0);
+      setDuration(starter.duration || 0);
+      setIsPlaying(true);
+      showToast(label ? `Reproduciendo ${label}: ${starter.title}` : `Reproduciendo: ${starter.title}`);
+    },
+    [showToast]
+  );
 
   const handleCreateAiMixPlaylist = useCallback(
     (playlist: Playlist, resolvedTracks: MediaItem[], playNow: boolean) => {
@@ -1710,6 +1771,7 @@ export default function App() {
               onOpenDownload={openDownloadForTrack}
               onOpenAiMode={() => openSearchOverlay('ai')}
               onOpenAiMix={() => openSearchOverlay('mix')}
+              onOpenExplore={(mode, q) => openSearchOverlay(mode, q || '')}
               onOpenSettings={() => {
                 setSettingsInitialSection('settings');
                 setSettingsOpen(true);
@@ -1913,10 +1975,13 @@ export default function App() {
       <SearchAndUrlView
         open={searchOverlayOpen}
         initialMode={searchInitialMode}
+        initialQuery={searchInitialQuery}
+        initialQueryToken={searchInitialQueryToken}
         tracks={tracks}
         currentTrackId={currentTrack?.id}
         onClose={() => setSearchOverlayOpen(false)}
         onPlayTrack={handlePlayTrack}
+        onPlayQueue={handlePlayQueue}
         onOpenDownload={setDownloadTarget}
         onAddExternalTrack={(extTrack, playImmediately, mode) => {
           setTracks((prev) =>

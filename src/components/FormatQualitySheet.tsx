@@ -97,16 +97,14 @@ export const FormatQualitySheet: React.FC<FormatQualitySheetProps> = ({ item, on
               setAlternatives(data.alternatives);
             }
           } else {
-            const alts: MultiSourceResult[] = Array.isArray(data.alternatives) ? data.alternatives : [];
+            const alts: MultiSourceResult[] = Array.isArray(data.alternatives)
+              ? data.alternatives.filter((a) => a.isFullTrack && (!a.duration || a.duration > 35))
+              : [];
             setAlternatives(alts);
             if (alts.length > 0) {
-              const best = alts.find((a) => a.isFullTrack) || alts[0];
-              setSelectedAltId(best.id);
-              if (!best.isFullTrack) {
-                setYtNote('Solo se encontró un avance corto en este momento. Puedes buscar otro título o pegar un enlace directo.');
-              }
-            } else if (!item.url) {
-              setYtNote('No se encontró una versión descargable automática para este título. Prueba buscarlo en YouTube o pegar un enlace directo.');
+              setSelectedAltId(alts[0].id);
+            } else {
+              setYtNote('Solo mostramos canciones originales completas. No se encontró versión completa para este título todavía; prueba buscar otro resultado o pegar un enlace directo.');
             }
           }
         })

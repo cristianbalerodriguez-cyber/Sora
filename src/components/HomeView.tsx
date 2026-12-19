@@ -1,7 +1,8 @@
 import React, { useState } from 'react';
-import { Bell, Clock, Download, Image as ImageIcon, Paintbrush, Play, RotateCcw, Sparkles, Video, Wand2, X } from 'lucide-react';
+import { Bell, Clock, Download, Image as ImageIcon, ListMusic, Paintbrush, Play, RotateCcw, Sparkles, Users, Video, Wand2, X } from 'lucide-react';
 import { AppSettings, MediaItem, NotificationItem, Playlist } from '../types/media';
 import { PWAInstallButton } from './PWAInstallButton';
+import { FEATURED_ARTISTS, FEATURED_PLAYLIST_QUERIES } from '../services/artistPlaylistApi';
 
 export const HOME_BG_PRESETS: Array<{ id: string; name: string; css: string }> = [
   { id: 'classic', name: 'Negro Clásico', css: 'linear-gradient(180deg, #181818 0%, #121212 45%, #0A0A0A 100%)' },
@@ -28,6 +29,7 @@ interface HomeViewProps {
   onOpenDownload: (track: MediaItem) => void;
   onOpenAiMode: () => void;
   onOpenAiMix: () => void;
+  onOpenExplore: (mode: 'artists' | 'playlists', query?: string) => void;
   onOpenSettings: () => void;
   onOpenApkCenter: () => void;
   onMarkNotificationsRead: () => void;
@@ -56,6 +58,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
   onOpenDownload,
   onOpenAiMode,
   onOpenAiMix,
+  onOpenExplore,
   onOpenApkCenter,
   onMarkNotificationsRead,
 }) => {
@@ -461,7 +464,93 @@ export const HomeView: React.FC<HomeViewProps> = ({
         onOpenDownload={onOpenDownload}
       />
 
-      {/* Horizontal Carousel 4: Playlists personalizadas */}
+      {/* Horizontal Carousel 4: Artistas populares (estilo Spotify) */}
+      <section className="space-y-3">
+        <div className="flex items-center justify-between gap-2">
+          <div>
+            <h2 className="text-lg sm:text-xl font-bold text-white flex items-center gap-2">
+              <Users className="w-5 h-5 text-[var(--sonora-accent)]" />
+              <span>Artistas populares</span>
+            </h2>
+            <p className="text-xs text-zinc-400 mt-0.5">
+              Canciones más famosas, álbumes originales y listas de cada artista
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => onOpenExplore('artists')}
+            className="text-xs font-bold text-[var(--sonora-accent)] hover:underline shrink-0"
+          >
+            Ver todos
+          </button>
+        </div>
+        <div className="flex gap-3.5 overflow-x-auto no-scrollbar pb-2">
+          {FEATURED_ARTISTS.map((fa) => (
+            <button
+              key={fa.name}
+              type="button"
+              onClick={() => onOpenExplore('artists', fa.name)}
+              className="group w-32 sm:w-36 shrink-0 p-3 rounded-2xl bg-[#181818] hover:bg-[#242424] border border-white/5 hover:border-[var(--sonora-accent)]/40 text-center transition-colors space-y-2.5"
+            >
+              <div className="w-20 h-20 mx-auto rounded-full bg-gradient-to-br from-[#1DB954]/35 via-[#1f2937] to-[#111111] border border-white/10 flex items-center justify-center shadow-lg group-hover:scale-105 transition-transform">
+                <span className="text-lg font-extrabold text-white tracking-tight">
+                  {fa.name
+                    .split(' ')
+                    .map((w) => w[0])
+                    .slice(0, 2)
+                    .join('')}
+                </span>
+              </div>
+              <div className="min-w-0">
+                <p className="text-sm font-bold text-white truncate">{fa.name}</p>
+                <p className="text-[11px] text-zinc-400 truncate mt-0.5">{fa.genre}</p>
+              </div>
+            </button>
+          ))}
+        </div>
+      </section>
+
+      {/* Horizontal Carousel 5: Listas como en Spotify */}
+      <section className="space-y-3">
+        <div className="flex items-center justify-between gap-2">
+          <div>
+            <h2 className="text-lg sm:text-xl font-bold text-white flex items-center gap-2">
+              <ListMusic className="w-5 h-5 text-[var(--sonora-accent)]" />
+              <span>Listas como en Spotify</span>
+            </h2>
+            <p className="text-xs text-zinc-400 mt-0.5">
+              Solo canciones originales completas en alta calidad
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => onOpenExplore('playlists')}
+            className="text-xs font-bold text-[var(--sonora-accent)] hover:underline shrink-0"
+          >
+            Ver todas
+          </button>
+        </div>
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+          {FEATURED_PLAYLIST_QUERIES.map((fp) => (
+            <button
+              key={fp.label}
+              type="button"
+              onClick={() => onOpenExplore('playlists', fp.query)}
+              className="group p-3.5 rounded-2xl bg-gradient-to-br from-[#1DB954]/18 to-[#181818] hover:from-[#1DB954]/28 border border-white/10 hover:border-[var(--sonora-accent)]/40 text-left transition-colors flex flex-col justify-between gap-3"
+            >
+              <div className="w-10 h-10 rounded-xl bg-[var(--sonora-accent)]/20 text-[var(--sonora-accent)] flex items-center justify-center">
+                <ListMusic className="w-5 h-5" />
+              </div>
+              <div className="min-w-0">
+                <p className="text-sm font-bold text-white truncate">{fp.label}</p>
+                <p className="text-[11px] text-zinc-400 line-clamp-1 mt-0.5">{fp.subtitle}</p>
+              </div>
+            </button>
+          ))}
+        </div>
+      </section>
+
+      {/* Horizontal Carousel 6: Playlists personalizadas */}
       <section className="space-y-3">
         <h2 className="text-lg sm:text-xl font-bold text-white">Playlists personalizadas</h2>
         <div className="flex gap-4 overflow-x-auto no-scrollbar pb-2">

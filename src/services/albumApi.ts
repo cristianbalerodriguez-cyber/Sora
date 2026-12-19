@@ -38,8 +38,18 @@ function upgradeItunesArt(url?: string): string {
   return url.replace('100x100bb', '600x600bb');
 }
 
+const NOISE_ALBUM_RE =
+  /\b(karaoke|instrumental|tribute|ringtone|lullaby|ultra\s*gaming|zzang|in\s*the\s*style\s*of|8d|sped\s*up|slowed)\b/i;
+
+function isCleanOriginalAlbum(title: string, query?: string): boolean {
+  const m = NOISE_ALBUM_RE.exec(title || '');
+  if (!m) return true;
+  return Boolean(query && query.toLowerCase().includes(m[0].toLowerCase().trim()));
+}
+
 /**
  * Searches real CORS-open music albums across JioSaavn mirrors + Apple Music / iTunes.
+ * Excludes karaoke, gaming compilations, tributes, and short non-original releases.
  */
 export async function searchAlbumsMultiSource(query: string): Promise<AlbumSummary[]> {
   const q = query.trim();
@@ -49,8 +59,9 @@ export async function searchAlbumsMultiSource(query: string): Promise<AlbumSumma
   const seen = new Set<string>();
 
   const pushAlbum = (a: AlbumSummary) => {
-    const key = `${a.source}:${a.title.toLowerCase()}:${a.artist.toLowerCase()}`;
-    if (!a.title || seen.has(key)) return;
+    if (!a.title || !isCleanOriginalAlbum(a.title, q)) return;
+    const key = `${a.title.toLowerCase()}:${a.artist.toLowerCase()}`;
+    if (seen.has(key)) return;
     seen.add(key);
     results.push(a);
   };
@@ -60,8 +71,8 @@ export async function searchAlbumsMultiSource(query: string): Promise<AlbumSumma
     (async () => {
       try {
         const resp = await fetchWithTimeout(
-          `https://saavn.sumit.co/api/search/albums?query=${encodeURIComponent(q)}&limit=10`,
-          {},
+          `https://saavn.sumit.co/api/search/albums?query=${encodeURIComponent(q)}&limit=12`,
+          { credentials: 'omit' },
           7500
         );
         if (!resp.ok) return;
@@ -238,7 +249,7 @@ export async function fetchAlbumTracks(album: AlbumSummary): Promise<AlbumTrack[
                 trackNumber: idx + 1,
               };
             })
-            .filter((t) => Boolean(t.audioUrl));
+            .filter((t) => Boolean(t.audioUrl) && (t.duration === 0 || t.duration > 35));
         }
       }
     } catch {
@@ -289,7 +300,7 @@ export async function fetchAlbumTracks(album: AlbumSummary): Promise<AlbumTrack[
                 trackNumber: idx + 1,
               };
             })
-            .filter((t) => Boolean(t.audioUrl));
+            .filter((t) => Boolean(t.audioUrl) && (t.duration === 0 || t.duration > 35));
         }
       }
     } catch {
@@ -321,7 +332,7 @@ export async function fetchAlbumTracks(album: AlbumSummary): Promise<AlbumTrack[
       }>;
     };
     return (data.results || [])
-      .filter((r) => r.wrapperType === 'track' && r.previewUrl)
+      .filter((r) => r.wrapperType === 'track' && (!r.trackTimeMillis || r.trackTimeMillis > 35000))
       .map((r, idx) => ({
         id: `itunes-${r.trackId || `${rawId}-${idx}`}`,
         title: r.trackName || `Pista ${idx + 1}`,
@@ -329,9 +340,10 @@ export async function fetchAlbumTracks(album: AlbumSummary): Promise<AlbumTrack[
         album: r.collectionName || album.title,
         duration: r.trackTimeMillis ? Math.round(r.trackTimeMillis / 1000) : 0,
         coverUrl: upgradeItunesArt(r.artworkUrl100) || album.coverUrl,
-        audioUrl: r.previewUrl || '',
+        // Never expose Apple's 30-second previewUrl — Sonora resolves the FULL original song automatically!
+        audioUrl: '',
         isFullTrack: false,
-        maxQualityLabel: 'M4A 256 kbps (Avance oficial)',
+        maxQualityLabel: 'Canción completa (auto)',
         sourceApp: 'Apple Music' as const,
         trackNumber: Number(r.trackNumber) || idx + 1,
       }));

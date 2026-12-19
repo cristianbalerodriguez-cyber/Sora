@@ -19,6 +19,8 @@ import {
   ArrowLeft,
   ListMusic,
   AlertCircle,
+  Users,
+  CheckCircle2,
 } from 'lucide-react';
 import { MediaItem, MultiSourceResult, Playlist, SearchHistoryEntry } from '../types/media';
 import { COVER_SOLAR } from '../data/catalog';
@@ -44,6 +46,17 @@ import {
   fetchAlbumTracks,
   searchAlbumsMultiSource,
 } from '../services/albumApi';
+import {
+  ArtistProfileData,
+  ArtistSummary,
+  FEATURED_ARTISTS,
+  FEATURED_PLAYLIST_QUERIES,
+  PlaylistSummary,
+  fetchArtistProfile,
+  fetchPlaylistTracks,
+  searchArtistsMultiSource,
+  searchPlaylistsMultiSource,
+} from '../services/artistPlaylistApi';
 
 interface ProbeResult {
   url: string;
@@ -60,21 +73,25 @@ interface ProbeResult {
   hlsVariants: Array<{ bandwidth?: number; resolution?: string; uri: string }>;
 }
 
+export type SearchPanelMode = 'search' | 'artists' | 'playlists' | 'albums' | 'ai' | 'mix' | 'url';
+
 interface SearchAndUrlViewProps {
   open: boolean;
-  initialMode?: 'search' | 'ai' | 'mix' | 'url';
+  initialMode?: SearchPanelMode;
+  initialQuery?: string;
+  initialQueryToken?: number;
   tracks: MediaItem[];
   currentTrackId?: string;
   onClose: () => void;
   onPlayTrack: (track: MediaItem, mode?: 'audio' | 'video') => void;
+  onPlayQueue: (queueTracks: MediaItem[], startIndex?: number, label?: string) => void;
   onOpenDownload: (target: DownloadSheetTarget) => void;
   onAddExternalTrack: (track: MediaItem, playImmediately: boolean, mode?: 'audio' | 'video') => void;
   onBatchDownloadTracks: (targets: DownloadSheetTarget[], label?: string) => void;
   onCreateAiMixPlaylist: (playlist: Playlist, resolvedTracks: MediaItem[], playNow: boolean) => void;
 }
 
-type SearchPanelMode = 'search' | 'albums' | 'ai' | 'mix' | 'url';
-type SourceAppFilter = 'all' | 'studio' | 'youtube' | 'audius' | 'itunes' | 'deezer' | 'archive';
+type SourceAppFilter = 'all' | 'studio' | 'youtube' | 'audius' | 'archive';
 type VersionFilter = 'all' | 'video' | 'audio' | 'live' | 'direct';
 
 const SOURCE_TABS: Array<{ id: SourceAppFilter; label: string }> = [
@@ -82,8 +99,6 @@ const SOURCE_TABS: Array<{ id: SourceAppFilter; label: string }> = [
   { id: 'studio', label: 'Estudio 320k' },
   { id: 'youtube', label: 'YouTube' },
   { id: 'audius', label: 'Audius' },
-  { id: 'itunes', label: 'Apple Music' },
-  { id: 'deezer', label: 'Deezer' },
   { id: 'archive', label: 'Internet Archive' },
 ];
 
@@ -122,10 +137,13 @@ function blobToBase64Raw(blob: Blob): Promise<string> {
 export const SearchAndUrlView: React.FC<SearchAndUrlViewProps> = ({
   open,
   initialMode = 'search',
+  initialQuery = '',
+  initialQueryToken = 0,
   tracks,
   currentTrackId,
   onClose,
   onPlayTrack,
+  onPlayQueue,
   onOpenDownload,
   onAddExternalTrack,
   onBatchDownloadTracks,
@@ -146,6 +164,20 @@ export const SearchAndUrlView: React.FC<SearchAndUrlViewProps> = ({
   const [albumTracks, setAlbumTracks] = useState<AlbumTrack[]>([]);
   const [loadingAlbumTracks, setLoadingAlbumTracks] = useState(false);
   const [selectedAlbumTrackIds, setSelectedAlbumTrackIds] = useState<Set<string>>(new Set());
+
+  // Artists (Spotify-style profile with famous songs, albums & playlists)
+  const [artistResults, setArtistResults] = useState<ArtistSummary[]>([]);
+  const [selectedArtist, setSelectedArtist] = useState<ArtistSummary | null>(null);
+  const [artistProfile, setArtistProfile] = useState<ArtistProfileData | null>(null);
+  const [loadingArtistProfile, setLoadingArtistProfile] = useState(false);
+
+  // Curated Playlists
+  const [playlistResults, setPlaylistResults] = useState<PlaylistSummary[]>([]);
+  const [selectedPlaylist, setSelectedPlaylist] = useState<PlaylistSummary | null>(null);
+  const [playlistTracks, setPlaylistTracks] = useState<MultiSourceResult[]>([]);
+  const [loadingPlaylistTracks, setLoadingPlaylistTracks] = useState(false);
+  const [selectedPlaylistTrackIds, setSelectedPlaylistTrackIds] = useState<Set<string>>(new Set());
+
   const [searchingOnline, setSearchingOnline] = useState(false);
   const [hasSearchedOnline, setHasSearchedOnline] = useState(false);
 
@@ -188,17 +220,28 @@ export const SearchAndUrlView: React.FC<SearchAndUrlViewProps> = ({
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
+  const lastAutoTokenRef = useRef<number>(0);
+
   useEffect(() => {
     if (open) {
       setPanelMode(initialMode);
-      window.setTimeout(() => {
-        if (initialMode === 'search') searchInputRef.current?.focus();
-      }, 120);
+      const shouldAutoRun = Boolean(initialQuery.trim()) && initialQueryToken !== lastAutoTokenRef.current;
+      if (shouldAutoRun) {
+        lastAutoTokenRef.current = initialQueryToken;
+        executeMultiAppSearch(initialQuery, 'all', {
+          targetMode: initialMode,
+          openTopArtist: initialMode === 'artists',
+        });
+      } else {
+        window.setTimeout(() => {
+          if (initialMode === 'search') searchInputRef.current?.focus();
+        }, 120);
+      }
     } else {
       stopRecordingCleanup();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, initialMode]);
+  }, [open, initialMode, initialQuery, initialQueryToken]);
 
   useEffect(() => {
     if (!open) return;
@@ -319,7 +362,11 @@ export const SearchAndUrlView: React.FC<SearchAndUrlViewProps> = ({
     };
   };
 
-  const executeMultiAppSearch = async (searchTerm: string, source: SourceAppFilter = sourceFilter) => {
+  const executeMultiAppSearch = async (
+    searchTerm: string,
+    source: SourceAppFilter = sourceFilter,
+    opts?: { targetMode?: SearchPanelMode; openTopArtist?: boolean }
+  ) => {
     const clean = searchTerm.trim();
     if (!clean) return;
     // Detect pasted URL automatically
@@ -329,23 +376,45 @@ export const SearchAndUrlView: React.FC<SearchAndUrlViewProps> = ({
       runUrlProbe(clean);
       return;
     }
-    if (panelMode !== 'albums') setPanelMode('search');
+    const nextMode = opts?.targetMode ?? panelMode;
+    if (nextMode !== 'albums' && nextMode !== 'artists' && nextMode !== 'playlists') {
+      setPanelMode('search');
+    } else if (opts?.targetMode) {
+      setPanelMode(opts.targetMode);
+    }
     setSelectedAlbum(null);
     setAlbumTracks([]);
+    setSelectedArtist(null);
+    setArtistProfile(null);
+    setSelectedPlaylist(null);
+    setPlaylistTracks([]);
     setQuery(clean);
     recordSearchTerm(clean);
     setSearchingOnline(true);
     setHasSearchedOnline(true);
     try {
-      const [results, albums] = await Promise.all([
+      const [results, albums, artists, playlistsFound] = await Promise.all([
         searchMusicMultiSource(clean, source),
         searchAlbumsMultiSource(clean),
+        searchArtistsMultiSource(clean),
+        searchPlaylistsMultiSource(clean),
       ]);
       setOnlineResults(results);
       setAlbumResults(albums);
+      setArtistResults(artists);
+      setPlaylistResults(playlistsFound);
+
+      if (opts?.openTopArtist && artists.length > 0) {
+        const cleanLow = clean.toLowerCase();
+        const bestArtist =
+          artists.find((a) => a.name.toLowerCase() === cleanLow) || artists[0];
+        handleOpenArtist(bestArtist);
+      }
     } catch {
       setOnlineResults([]);
       setAlbumResults([]);
+      setArtistResults([]);
+      setPlaylistResults([]);
     } finally {
       setSearchingOnline(false);
     }
@@ -366,6 +435,118 @@ export const SearchAndUrlView: React.FC<SearchAndUrlViewProps> = ({
     } finally {
       setLoadingAlbumTracks(false);
     }
+  };
+
+  const handleOpenArtist = async (artist: ArtistSummary) => {
+    setSelectedArtist(artist);
+    setPanelMode('artists');
+    setArtistProfile(null);
+    setLoadingArtistProfile(true);
+    try {
+      const profile = await fetchArtistProfile(artist);
+      setArtistProfile(profile);
+      setSelectedArtist(profile.artist);
+    } catch {
+      setArtistProfile({ artist, topSongs: [], albums: [], playlists: [] });
+    } finally {
+      setLoadingArtistProfile(false);
+    }
+  };
+
+  const handleOpenFeaturedArtist = async (name: string, genre: string) => {
+    setQuery(name);
+    setPanelMode('artists');
+    setSelectedArtist({ id: `seed-${name}`, name, coverUrl: '', genre, isVerified: true });
+    setArtistProfile(null);
+    setLoadingArtistProfile(true);
+    try {
+      const found = await searchArtistsMultiSource(name);
+      const best =
+        found.find((a) => a.name.toLowerCase() === name.toLowerCase()) ||
+        found[0] || { id: `seed-${name}`, name, coverUrl: '', genre, isVerified: true };
+      const profile = await fetchArtistProfile(best);
+      setArtistProfile(profile);
+      setSelectedArtist(profile.artist);
+    } catch {
+      setArtistProfile({
+        artist: { id: `seed-${name}`, name, coverUrl: '', genre, isVerified: true },
+        topSongs: [],
+        albums: [],
+        playlists: [],
+      });
+    } finally {
+      setLoadingArtistProfile(false);
+    }
+  };
+
+  const handleOpenPlaylist = async (pl: PlaylistSummary) => {
+    setSelectedPlaylist(pl);
+    setPanelMode('playlists');
+    setPlaylistTracks([]);
+    setSelectedPlaylistTrackIds(new Set());
+    setLoadingPlaylistTracks(true);
+    try {
+      const list = await fetchPlaylistTracks(pl.id);
+      setPlaylistTracks(list);
+      setSelectedPlaylistTrackIds(new Set(list.map((t) => t.id)));
+    } catch {
+      setPlaylistTracks([]);
+    } finally {
+      setLoadingPlaylistTracks(false);
+    }
+  };
+
+  const togglePlaylistTrackSelection = (id: string) => {
+    setSelectedPlaylistTrackIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const handleDownloadPlaylistSelection = (allTracks: boolean) => {
+    const chosen = allTracks
+      ? playlistTracks
+      : playlistTracks.filter((t) => selectedPlaylistTrackIds.has(t.id));
+    if (chosen.length === 0) return;
+    const targets: DownloadSheetTarget[] = chosen.map((t) => ({
+      mediaId: t.id,
+      url: t.audioStreamUrl || '',
+      sourceApp: t.sourceApp,
+      title: t.title,
+      artist: t.artist,
+      album: selectedPlaylist?.name || t.album,
+      coverUrl: t.coverUrl || selectedPlaylist?.coverUrl || COVER_SOLAR,
+      hasVideo: false,
+      isFullTrack: true,
+      expectedDuration: t.duration,
+    }));
+    const label = allTracks
+      ? `Lista "${selectedPlaylist?.name || 'Lista'}" (${targets.length} canciones)`
+      : `${targets.length} ${targets.length === 1 ? 'canción seleccionada' : 'canciones seleccionadas'} de "${selectedPlaylist?.name || 'Lista'}"`;
+    onBatchDownloadTracks(targets, label);
+  };
+
+  const handleDownloadArtistTopSongs = () => {
+    const songs = artistProfile?.topSongs || [];
+    if (songs.length === 0) return;
+    const targets: DownloadSheetTarget[] = songs.slice(0, 15).map((t) => ({
+      mediaId: t.id,
+      url: t.audioStreamUrl || '',
+      sourceApp: t.sourceApp,
+      title: t.title,
+      artist: t.artist,
+      album: t.album,
+      coverUrl: t.coverUrl || selectedArtist?.coverUrl || COVER_SOLAR,
+      hasVideo: false,
+      isFullTrack: true,
+      expectedDuration: t.duration,
+    }));
+    onBatchDownloadTracks(
+      targets,
+      `Top de ${selectedArtist?.name || 'Artista'} (${targets.length} canciones)`
+    );
   };
 
   const toggleAlbumTrackSelection = (id: string) => {
@@ -784,6 +965,8 @@ export const SearchAndUrlView: React.FC<SearchAndUrlViewProps> = ({
           {(
             [
               { id: 'search', label: 'Todos los resultados', icon: Search },
+              { id: 'artists', label: `Artistas${artistResults.length > 0 ? ` (${artistResults.length})` : ''}`, icon: Users },
+              { id: 'playlists', label: `Listas${playlistResults.length > 0 ? ` (${playlistResults.length})` : ''}`, icon: ListMusic },
               { id: 'albums', label: `Álbumes${albumResults.length > 0 ? ` (${albumResults.length})` : ''}`, icon: Disc3 },
               { id: 'ai', label: 'Modo IA', icon: Sparkles },
               { id: 'mix', label: 'Mixes con IA', icon: Wand2 },
@@ -1108,6 +1291,59 @@ export const SearchAndUrlView: React.FC<SearchAndUrlViewProps> = ({
                 </section>
               )}
 
+              {/* Matching Artists Strip (Spotify-style circular portraits) */}
+              {hasSearchedOnline && artistResults.length > 0 && (
+                <section className="space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <h2 className="text-base font-bold text-white flex items-center gap-2">
+                      <Users className="w-4 h-4 text-[var(--sonora-accent)]" />
+                      <span>Artistas ({artistResults.length})</span>
+                    </h2>
+                    <button
+                      type="button"
+                      onClick={() => setPanelMode('artists')}
+                      className="text-xs font-bold text-[var(--sonora-accent)] hover:underline"
+                    >
+                      Ver todos
+                    </button>
+                  </div>
+                  <div className="flex gap-3 overflow-x-auto no-scrollbar pb-1">
+                    {artistResults.slice(0, 6).map((art) => (
+                      <button
+                        key={art.id}
+                        type="button"
+                        onClick={() => handleOpenArtist(art)}
+                        className="w-32 sm:w-36 shrink-0 p-3 rounded-2xl bg-[#161616] hover:bg-[#222222] border border-white/5 hover:border-[var(--sonora-accent)]/40 text-center transition-colors space-y-2"
+                      >
+                        <div className="w-20 h-20 mx-auto rounded-full overflow-hidden bg-[#242424] flex items-center justify-center shadow-lg">
+                          {art.coverUrl ? (
+                            <img
+                              src={art.coverUrl}
+                              alt={art.name}
+                              referrerPolicy="no-referrer"
+                              className="w-full h-full object-cover"
+                            />
+                          ) : (
+                            <span className="text-xl font-extrabold text-[var(--sonora-accent)]">
+                              {art.name.slice(0, 2).toUpperCase()}
+                            </span>
+                          )}
+                        </div>
+                        <div className="min-w-0">
+                          <p className="text-xs font-bold text-white truncate flex items-center justify-center gap-1">
+                            <span className="truncate">{art.name}</span>
+                            {art.isVerified && (
+                              <CheckCircle2 className="w-3.5 h-3.5 text-[#38bdf8] shrink-0" />
+                            )}
+                          </p>
+                          <p className="text-[11px] text-zinc-400 truncate">{art.genre}</p>
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                </section>
+              )}
+
               {/* Matching Albums Strip inside All Results */}
               {hasSearchedOnline && albumResults.length > 0 && (
                 <section className="space-y-3">
@@ -1143,6 +1379,48 @@ export const SearchAndUrlView: React.FC<SearchAndUrlViewProps> = ({
                           <p className="text-[11px] text-zinc-400 truncate">
                             {alb.artist}
                             {alb.year ? ` · ${alb.year}` : ''}
+                          </p>
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                </section>
+              )}
+
+              {/* Matching Curated Playlists Strip */}
+              {hasSearchedOnline && playlistResults.length > 0 && (
+                <section className="space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <h2 className="text-base font-bold text-white flex items-center gap-2">
+                      <ListMusic className="w-4 h-4 text-[var(--sonora-accent)]" />
+                      <span>Listas y Playlists ({playlistResults.length})</span>
+                    </h2>
+                    <button
+                      type="button"
+                      onClick={() => setPanelMode('playlists')}
+                      className="text-xs font-bold text-[var(--sonora-accent)] hover:underline"
+                    >
+                      Ver todas
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                    {playlistResults.slice(0, 4).map((pl) => (
+                      <button
+                        key={pl.id}
+                        type="button"
+                        onClick={() => handleOpenPlaylist(pl)}
+                        className="p-2.5 rounded-2xl bg-[#161616] hover:bg-[#222222] border border-white/5 hover:border-white/15 text-left transition-colors space-y-2"
+                      >
+                        <img
+                          src={pl.coverUrl || COVER_SOLAR}
+                          alt={pl.name}
+                          referrerPolicy="no-referrer"
+                          className="w-full aspect-square rounded-xl object-cover bg-[#242424]"
+                        />
+                        <div className="min-w-0">
+                          <p className="text-xs font-bold text-white truncate">{pl.name}</p>
+                          <p className="text-[11px] text-zinc-400 truncate">
+                            {pl.songCount > 0 ? `${pl.songCount} canciones` : pl.subtitle}
                           </p>
                         </div>
                       </button>
@@ -1188,7 +1466,7 @@ export const SearchAndUrlView: React.FC<SearchAndUrlViewProps> = ({
                     <div className="p-12 rounded-2xl bg-[#161616] flex flex-col items-center justify-center gap-3 text-zinc-300">
                       <Loader2 className="w-7 h-7 animate-spin text-[var(--sonora-accent)]" />
                       <p className="text-sm text-center">
-                        Buscando en YouTube, Estudio 320k, Audius, Apple Music, Deezer e Internet Archive...
+                        Buscando canciones originales completas en Estudio 320k, YouTube, Audius e Internet Archive...
                       </p>
                     </div>
                   ) : filteredOnline.length === 0 ? (
@@ -1234,8 +1512,7 @@ export const SearchAndUrlView: React.FC<SearchAndUrlViewProps> = ({
                                 </p>
                                 <p className="text-[11px] text-zinc-400 mt-0.5 tabular-nums">
                                   {item.duration > 0 ? `${formatTime(item.duration)} · ` : ''}
-                                  {item.maxQualityLabel}
-                                  {item.isFullTrack ? ' · Completa' : ' · Avance'}
+                                  {item.maxQualityLabel} · Original completa
                                 </p>
                               </div>
                             </button>
@@ -1783,6 +2060,596 @@ export const SearchAndUrlView: React.FC<SearchAndUrlViewProps> = ({
                             <p className="text-[11px] font-semibold text-[var(--sonora-accent)] truncate mt-1">
                               {alb.trackCount > 0 ? `${alb.trackCount} canciones` : alb.sourceLabel}
                             </p>
+                          </div>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </section>
+          )}
+
+          {/* --- MODE 6: SPOTIFY-STYLE ARTISTS & FAMOUS SONGS --- */}
+          {panelMode === 'artists' && (
+            <section className="space-y-5">
+              {selectedArtist ? (
+                <div className="space-y-6">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedArtist(null);
+                      setArtistProfile(null);
+                    }}
+                    className="inline-flex items-center gap-1.5 text-xs font-bold text-zinc-300 hover:text-white"
+                  >
+                    <ArrowLeft className="w-4 h-4" />
+                    <span>Volver a artistas</span>
+                  </button>
+
+                  {/* Artist Hero Banner */}
+                  <div className="rounded-3xl bg-gradient-to-br from-[#1DB954]/25 via-[#181818] to-[#121212] border border-white/10 p-5 sm:p-7 flex flex-col sm:flex-row gap-5 sm:items-center justify-between">
+                    <div className="flex items-center gap-4 sm:gap-5 min-w-0">
+                      <div className="w-24 h-24 sm:w-28 sm:h-28 rounded-full overflow-hidden bg-[#242424] shadow-2xl border-2 border-white/15 shrink-0 flex items-center justify-center">
+                        {selectedArtist.coverUrl ? (
+                          <img
+                            src={selectedArtist.coverUrl}
+                            alt={selectedArtist.name}
+                            referrerPolicy="no-referrer"
+                            className="w-full h-full object-cover"
+                          />
+                        ) : (
+                          <span className="text-3xl font-extrabold text-[var(--sonora-accent)]">
+                            {selectedArtist.name.slice(0, 2).toUpperCase()}
+                          </span>
+                        )}
+                      </div>
+                      <div className="min-w-0">
+                        <p className="text-xs font-bold text-[#38bdf8] flex items-center gap-1.5">
+                          <CheckCircle2 className="w-4 h-4" />
+                          <span>Artista verificado · Canciones completas</span>
+                        </p>
+                        <h2 className="text-2xl sm:text-3xl font-extrabold text-white truncate mt-1">
+                          {selectedArtist.name}
+                        </h2>
+                        <p className="text-xs text-zinc-300 mt-1">
+                          {selectedArtist.genre}
+                          {artistProfile && artistProfile.topSongs.length > 0
+                            ? ` · ${artistProfile.topSongs.length} éxitos`
+                            : ''}
+                          {artistProfile && artistProfile.albums.length > 0
+                            ? ` · ${artistProfile.albums.length} álbumes`
+                            : ''}
+                        </p>
+                      </div>
+                    </div>
+
+                    {artistProfile && artistProfile.topSongs.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onPlayQueue(
+                              artistProfile.topSongs.map(convertResultToMediaItem),
+                              0,
+                              `Top de ${selectedArtist.name}`
+                            )
+                          }
+                          className="min-h-[44px] px-5 rounded-full bg-[var(--sonora-accent)] hover:brightness-110 text-xs font-extrabold text-black flex items-center gap-2 shadow-lg"
+                        >
+                          <Play className="w-4 h-4 fill-current" />
+                          <span>Reproducir top</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleDownloadArtistTopSongs}
+                          className="min-h-[44px] px-4 rounded-full bg-[#242424] hover:bg-[#323232] border border-white/10 text-xs font-bold text-white flex items-center gap-1.5"
+                        >
+                          <Download className="w-4 h-4 text-[var(--sonora-accent)]" />
+                          <span>Descargar top</span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  {loadingArtistProfile ? (
+                    <div className="p-12 rounded-2xl bg-[#161616] flex flex-col items-center gap-3 text-zinc-300">
+                      <Loader2 className="w-7 h-7 animate-spin text-[var(--sonora-accent)]" />
+                      <p className="text-xs text-center">
+                        Cargando canciones más famosas, álbumes y listas de {selectedArtist.name}...
+                      </p>
+                    </div>
+                  ) : (
+                    <>
+                      {/* Popular / Famous Songs (Numbered Spotify List) */}
+                      <div className="space-y-3">
+                        <h3 className="text-lg font-extrabold text-white">Canciones más famosas</h3>
+                        {!artistProfile || artistProfile.topSongs.length === 0 ? (
+                          <div className="p-6 rounded-2xl bg-[#161616] text-sm text-zinc-400">
+                            No se encontraron canciones completas ahora. Intenta buscar el nombre de una canción junto al artista arriba.
+                          </div>
+                        ) : (
+                          <div className="divide-y divide-white/5 rounded-2xl bg-[#161616] overflow-hidden">
+                            {artistProfile.topSongs.map((song, idx) => {
+                              const active = song.id === currentTrackId;
+                              return (
+                                <div
+                                  key={song.id}
+                                  className="flex items-center justify-between gap-3 px-4 py-3 hover:bg-white/5 transition-colors"
+                                >
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      onPlayQueue(
+                                        artistProfile.topSongs.map(convertResultToMediaItem),
+                                        idx,
+                                        `Top de ${selectedArtist.name}`
+                                      )
+                                    }
+                                    className="flex items-center gap-3.5 min-w-0 flex-1 text-left"
+                                  >
+                                    <span className="w-6 text-center text-xs font-mono text-zinc-400 shrink-0 tabular-nums">
+                                      {idx + 1}
+                                    </span>
+                                    <img
+                                      src={song.coverUrl || selectedArtist.coverUrl || COVER_SOLAR}
+                                      alt={song.title}
+                                      referrerPolicy="no-referrer"
+                                      className="w-12 h-12 rounded-lg object-cover bg-[#242424] shrink-0"
+                                    />
+                                    <div className="min-w-0">
+                                      <p
+                                        className={`text-sm font-bold truncate ${
+                                          active ? 'text-[var(--sonora-accent)]' : 'text-white'
+                                        }`}
+                                      >
+                                        {song.title}
+                                      </p>
+                                      <p className="text-[11px] text-zinc-400 truncate tabular-nums">
+                                        {song.artist}
+                                        {song.duration > 0 ? ` · ${formatTime(song.duration)}` : ''}
+                                        {' · Original completa'}
+                                      </p>
+                                    </div>
+                                  </button>
+
+                                  <div className="flex items-center gap-1.5 shrink-0">
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        onPlayQueue(
+                                          artistProfile.topSongs.map(convertResultToMediaItem),
+                                          idx,
+                                          `Top de ${selectedArtist.name}`
+                                        )
+                                      }
+                                      aria-label={`Escuchar ${song.title}`}
+                                      className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg bg-[#242424] hover:bg-[#323232] text-white"
+                                    >
+                                      <Play className="w-3.5 h-3.5 fill-current" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleDownloadOnlineResult(song)}
+                                      aria-label={`Descargar ${song.title}`}
+                                      className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg bg-[var(--sonora-accent)] text-black"
+                                    >
+                                      <Download className="w-3.5 h-3.5" />
+                                    </button>
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Artist Official Albums Grid */}
+                      {artistProfile && artistProfile.albums.length > 0 && (
+                        <div className="space-y-3">
+                          <h3 className="text-lg font-extrabold text-white">
+                            Álbumes de {selectedArtist.name} ({artistProfile.albums.length})
+                          </h3>
+                          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3.5">
+                            {artistProfile.albums.map((alb) => (
+                              <button
+                                key={alb.id}
+                                type="button"
+                                onClick={() => handleOpenAlbum(alb)}
+                                className="p-3 rounded-2xl bg-[#161616] hover:bg-[#222222] border border-white/5 hover:border-[var(--sonora-accent)]/40 text-left transition-colors space-y-2"
+                              >
+                                <img
+                                  src={alb.coverUrl || selectedArtist.coverUrl || COVER_SOLAR}
+                                  alt={alb.title}
+                                  referrerPolicy="no-referrer"
+                                  className="w-full aspect-square rounded-xl object-cover bg-[#242424]"
+                                />
+                                <div className="min-w-0">
+                                  <p className="text-sm font-bold text-white truncate">{alb.title}</p>
+                                  <p className="text-xs text-zinc-400 truncate">
+                                    {alb.year || 'Álbum'}
+                                    {alb.trackCount > 0 ? ` · ${alb.trackCount} canciones` : ''}
+                                  </p>
+                                </div>
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Artist Curated Playlists Grid */}
+                      {artistProfile && artistProfile.playlists.length > 0 && (
+                        <div className="space-y-3">
+                          <h3 className="text-lg font-extrabold text-white">
+                            Listas de {selectedArtist.name} ({artistProfile.playlists.length})
+                          </h3>
+                          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3.5">
+                            {artistProfile.playlists.map((pl) => (
+                              <button
+                                key={pl.id}
+                                type="button"
+                                onClick={() => handleOpenPlaylist(pl)}
+                                className="p-3 rounded-2xl bg-[#161616] hover:bg-[#222222] border border-white/5 hover:border-[var(--sonora-accent)]/40 text-left transition-colors space-y-2"
+                              >
+                                <img
+                                  src={pl.coverUrl || selectedArtist.coverUrl || COVER_SOLAR}
+                                  alt={pl.name}
+                                  referrerPolicy="no-referrer"
+                                  className="w-full aspect-square rounded-xl object-cover bg-[#242424]"
+                                />
+                                <div className="min-w-0">
+                                  <p className="text-sm font-bold text-white truncate">{pl.name}</p>
+                                  <p className="text-xs text-zinc-400 truncate">
+                                    {pl.songCount > 0 ? `${pl.songCount} canciones` : pl.subtitle}
+                                  </p>
+                                </div>
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
+              ) : (
+                <div className="space-y-5">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <h2 className="text-lg font-extrabold text-white">
+                      {artistResults.length > 0 ? `Artistas encontrados (${artistResults.length})` : 'Artistas populares'}
+                    </h2>
+                    <p className="text-xs text-zinc-400">
+                      Toca un artista para ver sus canciones más famosas, álbumes y listas
+                    </p>
+                  </div>
+
+                  {searchingOnline ? (
+                    <div className="p-10 rounded-2xl bg-[#161616] flex flex-col items-center gap-3 text-zinc-300">
+                      <Loader2 className="w-6 h-6 animate-spin text-[var(--sonora-accent)]" />
+                      <p className="text-xs">Buscando artistas...</p>
+                    </div>
+                  ) : artistResults.length > 0 ? (
+                    <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3.5">
+                      {artistResults.map((art) => (
+                        <button
+                          key={art.id}
+                          type="button"
+                          onClick={() => handleOpenArtist(art)}
+                          className="p-4 rounded-2xl bg-[#161616] hover:bg-[#222222] border border-white/5 hover:border-[var(--sonora-accent)]/40 text-center transition-colors space-y-3"
+                        >
+                          <div className="w-24 h-24 mx-auto rounded-full overflow-hidden bg-[#242424] flex items-center justify-center shadow-lg">
+                            {art.coverUrl ? (
+                              <img
+                                src={art.coverUrl}
+                                alt={art.name}
+                                referrerPolicy="no-referrer"
+                                className="w-full h-full object-cover"
+                              />
+                            ) : (
+                              <span className="text-2xl font-extrabold text-[var(--sonora-accent)]">
+                                {art.name.slice(0, 2).toUpperCase()}
+                              </span>
+                            )}
+                          </div>
+                          <div className="min-w-0">
+                            <p className="text-sm font-bold text-white truncate flex items-center justify-center gap-1">
+                              <span className="truncate">{art.name}</span>
+                              {art.isVerified && (
+                                <CheckCircle2 className="w-3.5 h-3.5 text-[#38bdf8] shrink-0" />
+                              )}
+                            </p>
+                            <p className="text-xs text-zinc-400 truncate mt-0.5">{art.genre}</p>
+                          </div>
+                        </button>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-3">
+                      {FEATURED_ARTISTS.map((fa) => (
+                        <button
+                          key={fa.name}
+                          type="button"
+                          onClick={() => handleOpenFeaturedArtist(fa.name, fa.genre)}
+                          className="p-4 rounded-2xl bg-[#161616] hover:bg-[#222222] border border-white/5 hover:border-[var(--sonora-accent)]/40 text-center transition-colors space-y-2.5"
+                        >
+                          <div className="w-16 h-16 mx-auto rounded-full bg-gradient-to-br from-[#1DB954]/30 to-[#27272a] border border-white/10 flex items-center justify-center">
+                            <span className="text-lg font-extrabold text-white">
+                              {fa.name
+                                .split(' ')
+                                .map((w) => w[0])
+                                .slice(0, 2)
+                                .join('')}
+                            </span>
+                          </div>
+                          <div className="min-w-0">
+                            <p className="text-sm font-bold text-white truncate">{fa.name}</p>
+                            <p className="text-[11px] text-zinc-400 truncate">{fa.genre}</p>
+                          </div>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </section>
+          )}
+
+          {/* --- MODE 7: CURATED PLAYLISTS (FULL-LENGTH 320 KBPS, SELECTIVE / FULL DOWNLOAD) --- */}
+          {panelMode === 'playlists' && (
+            <section className="space-y-5">
+              {selectedPlaylist ? (
+                <div className="space-y-4">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedPlaylist(null)}
+                    className="inline-flex items-center gap-1.5 text-xs font-bold text-zinc-300 hover:text-white"
+                  >
+                    <ArrowLeft className="w-4 h-4" />
+                    <span>Volver a listas</span>
+                  </button>
+
+                  <div className="rounded-2xl bg-gradient-to-br from-[#1DB954]/20 via-[#161616] to-[#121212] border border-white/10 p-4 sm:p-6 flex flex-col sm:flex-row gap-4 sm:items-center justify-between">
+                    <div className="flex items-center gap-4 min-w-0">
+                      <img
+                        src={selectedPlaylist.coverUrl || COVER_SOLAR}
+                        alt={selectedPlaylist.name}
+                        referrerPolicy="no-referrer"
+                        className="w-20 h-20 sm:w-24 sm:h-24 rounded-xl object-cover bg-[#242424] shrink-0 shadow-xl"
+                      />
+                      <div className="min-w-0">
+                        <p className="text-[11px] font-bold text-[var(--sonora-accent)]">
+                          Lista oficial · Canciones completas
+                        </p>
+                        <h2 className="text-xl sm:text-2xl font-extrabold text-white truncate">
+                          {selectedPlaylist.name}
+                        </h2>
+                        <p className="text-xs text-zinc-300 truncate mt-0.5">
+                          {playlistTracks.length > 0
+                            ? `${playlistTracks.length} canciones originales completas`
+                            : selectedPlaylist.subtitle}
+                        </p>
+                      </div>
+                    </div>
+
+                    {playlistTracks.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onPlayQueue(
+                              playlistTracks.map(convertResultToMediaItem),
+                              0,
+                              selectedPlaylist.name
+                            )
+                          }
+                          className="min-h-[42px] px-4 rounded-xl bg-white text-black hover:brightness-95 text-xs font-extrabold flex items-center gap-1.5"
+                        >
+                          <Play className="w-4 h-4 fill-current" />
+                          <span>Reproducir lista</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDownloadPlaylistSelection(true)}
+                          className="min-h-[42px] px-4 rounded-xl bg-[var(--sonora-accent)] hover:brightness-110 text-xs font-extrabold text-black flex items-center gap-1.5"
+                        >
+                          <Download className="w-4 h-4" />
+                          <span>Descargar lista completa</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={selectedPlaylistTrackIds.size === 0}
+                          onClick={() => handleDownloadPlaylistSelection(false)}
+                          className="min-h-[42px] px-4 rounded-xl bg-[#252525] hover:bg-[#323232] disabled:opacity-40 text-xs font-bold text-white flex items-center gap-1.5"
+                        >
+                          <Check className="w-4 h-4 text-[var(--sonora-accent)]" />
+                          <span>Descargar seleccionadas ({selectedPlaylistTrackIds.size})</span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  {loadingPlaylistTracks ? (
+                    <div className="p-10 rounded-2xl bg-[#161616] flex flex-col items-center gap-2.5 text-zinc-300">
+                      <Loader2 className="w-6 h-6 animate-spin text-[var(--sonora-accent)]" />
+                      <p className="text-xs">Cargando todas las canciones de la lista...</p>
+                    </div>
+                  ) : playlistTracks.length === 0 ? (
+                    <div className="p-8 rounded-2xl bg-[#161616] text-center text-sm text-zinc-300">
+                      No se pudieron cargar las canciones de esta lista ahora. Prueba con otra lista.
+                    </div>
+                  ) : (
+                    <div className="space-y-2.5">
+                      <div className="flex items-center justify-between gap-2 px-1">
+                        <p className="text-xs text-zinc-400">
+                          Selecciona canciones específicas o baja la lista entera en alta calidad.
+                        </p>
+                        <div className="flex items-center gap-3 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setSelectedPlaylistTrackIds(new Set(playlistTracks.map((t) => t.id)))
+                            }
+                            className="text-xs font-bold text-[var(--sonora-accent)]"
+                          >
+                            Todas
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setSelectedPlaylistTrackIds(new Set())}
+                            className="text-xs font-semibold text-zinc-400 hover:text-white"
+                          >
+                            Ninguna
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="divide-y divide-white/5 rounded-2xl bg-[#161616] overflow-hidden">
+                        {playlistTracks.map((song, idx) => {
+                          const checked = selectedPlaylistTrackIds.has(song.id);
+                          const isCurrent = song.id === currentTrackId;
+                          return (
+                            <div
+                              key={song.id}
+                              className="flex items-center justify-between gap-3 px-3.5 py-3 hover:bg-white/5 transition-colors"
+                            >
+                              <div className="flex items-center gap-3 min-w-0 flex-1">
+                                <button
+                                  type="button"
+                                  onClick={() => togglePlaylistTrackSelection(song.id)}
+                                  aria-label={checked ? `Desmarcar ${song.title}` : `Marcar ${song.title}`}
+                                  className={`w-6 h-6 rounded-md border flex items-center justify-center shrink-0 transition-colors ${
+                                    checked
+                                      ? 'bg-[var(--sonora-accent)] border-[var(--sonora-accent)] text-black'
+                                      : 'border-white/25 bg-transparent text-transparent hover:border-white/50'
+                                  }`}
+                                >
+                                  <Check className="w-3.5 h-3.5 stroke-[3]" />
+                                </button>
+                                <span className="text-xs font-mono text-zinc-500 w-5 text-center shrink-0 tabular-nums">
+                                  {idx + 1}
+                                </span>
+                                <img
+                                  src={song.coverUrl || selectedPlaylist.coverUrl || COVER_SOLAR}
+                                  alt={song.title}
+                                  referrerPolicy="no-referrer"
+                                  className="w-10 h-10 rounded-lg object-cover bg-[#242424] shrink-0"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    onPlayQueue(
+                                      playlistTracks.map(convertResultToMediaItem),
+                                      idx,
+                                      selectedPlaylist.name
+                                    )
+                                  }
+                                  className="min-w-0 flex-1 text-left"
+                                >
+                                  <p
+                                    className={`text-sm font-bold truncate ${
+                                      isCurrent ? 'text-[var(--sonora-accent)]' : 'text-white'
+                                    }`}
+                                  >
+                                    {song.title}
+                                  </p>
+                                  <p className="text-[11px] text-zinc-400 truncate tabular-nums">
+                                    {song.artist}
+                                    {song.duration > 0 ? ` · ${formatTime(song.duration)}` : ''}
+                                    {' · Original completa'}
+                                  </p>
+                                </button>
+                              </div>
+
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    onPlayQueue(
+                                      playlistTracks.map(convertResultToMediaItem),
+                                      idx,
+                                      selectedPlaylist.name
+                                    )
+                                  }
+                                  aria-label={`Escuchar ${song.title}`}
+                                  className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg bg-[#242424] hover:bg-[#323232] text-white"
+                                >
+                                  <Play className="w-3.5 h-3.5 fill-current" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleDownloadOnlineResult(song)}
+                                  aria-label={`Descargar ${song.title}`}
+                                  className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg bg-[var(--sonora-accent)] text-black"
+                                >
+                                  <Download className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="space-y-5">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <h2 className="text-lg font-extrabold text-white">
+                      {playlistResults.length > 0
+                        ? `Listas encontradas (${playlistResults.length})`
+                        : 'Explorar listas como en Spotify'}
+                    </h2>
+                    <p className="text-xs text-zinc-400">
+                      Todas las listas traen canciones originales completas
+                    </p>
+                  </div>
+
+                  {searchingOnline ? (
+                    <div className="p-10 rounded-2xl bg-[#161616] flex flex-col items-center gap-3 text-zinc-300">
+                      <Loader2 className="w-6 h-6 animate-spin text-[var(--sonora-accent)]" />
+                      <p className="text-xs">Buscando listas y playlists...</p>
+                    </div>
+                  ) : playlistResults.length > 0 ? (
+                    <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3.5">
+                      {playlistResults.map((pl) => (
+                        <button
+                          key={pl.id}
+                          type="button"
+                          onClick={() => handleOpenPlaylist(pl)}
+                          className="p-3 rounded-2xl bg-[#161616] hover:bg-[#222222] border border-white/5 hover:border-[var(--sonora-accent)]/40 text-left transition-colors space-y-2.5"
+                        >
+                          <img
+                            src={pl.coverUrl || COVER_SOLAR}
+                            alt={pl.name}
+                            referrerPolicy="no-referrer"
+                            className="w-full aspect-square rounded-xl object-cover bg-[#242424]"
+                          />
+                          <div className="min-w-0">
+                            <p className="text-sm font-bold text-white truncate">{pl.name}</p>
+                            <p className="text-xs text-zinc-400 truncate mt-0.5">{pl.subtitle}</p>
+                            <p className="text-[11px] font-semibold text-[var(--sonora-accent)] truncate mt-1">
+                              {pl.songCount > 0 ? `${pl.songCount} canciones` : 'Abrir lista'}
+                            </p>
+                          </div>
+                        </button>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3">
+                      {FEATURED_PLAYLIST_QUERIES.map((fp) => (
+                        <button
+                          key={fp.label}
+                          type="button"
+                          onClick={() =>
+                            executeMultiAppSearch(fp.query, 'all', { targetMode: 'playlists' })
+                          }
+                          className="p-4 rounded-2xl bg-gradient-to-br from-[#1DB954]/15 to-[#161616] hover:from-[#1DB954]/25 border border-white/10 hover:border-[var(--sonora-accent)]/40 text-left transition-colors flex items-center gap-3.5"
+                        >
+                          <div className="w-12 h-12 rounded-xl bg-[var(--sonora-accent)]/20 text-[var(--sonora-accent)] flex items-center justify-center shrink-0">
+                            <ListMusic className="w-6 h-6" />
+                          </div>
+                          <div className="min-w-0">
+                            <p className="text-sm font-bold text-white truncate">{fp.label}</p>
+                            <p className="text-xs text-zinc-400 truncate mt-0.5">{fp.subtitle}</p>
                           </div>
                         </button>
                       ))}

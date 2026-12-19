@@ -187,7 +187,9 @@ export default function App() {
   }, []);
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const plainAudioRef = useRef<HTMLAudioElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const [plainFallbackKey, setPlainFallbackKey] = useState<string>('');
   const ytContainerRef = useRef<HTMLDivElement | null>(null);
   const ytPlayerRef = useRef<YTPlayerInstance | null>(null);
   const ytReadyRef = useRef<boolean>(false);
@@ -210,6 +212,22 @@ export default function App() {
   );
 
   const isYoutubePlayback = Boolean(currentTrack?.youtubeId && !currentTrack.audioUrl);
+
+  const isCorsOpenAudioUrl = (url: string): boolean =>
+    url.startsWith('/') ||
+    url.startsWith('blob:') ||
+    url.startsWith('data:') ||
+    /saavncdn\.com/i.test(url);
+
+  const activeAudioKind: 'video' | 'cors-audio' | 'plain-audio' | 'youtube' = useMemo(() => {
+    if (isYoutubePlayback) return 'youtube';
+    if (playerMode === 'video' && currentTrack?.videoUrl && fullPlayerOpen) return 'video';
+    const raw = currentTrack?.audioUrl || currentTrack?.videoUrl || '';
+    const resolved = resolvePlayableUrl(raw);
+    if (!resolved) return 'cors-audio';
+    if (currentTrack && plainFallbackKey === `${currentTrack.id}:${resolved}`) return 'plain-audio';
+    return isCorsOpenAudioUrl(resolved) ? 'cors-audio' : 'plain-audio';
+  }, [isYoutubePlayback, playerMode, currentTrack, fullPlayerOpen, plainFallbackKey]);
 
   useEffect(() => {
     document.documentElement.style.setProperty('--sonora-accent', appSettings.accentColor);
@@ -620,12 +638,11 @@ export default function App() {
   }, []);
 
   const getActiveMediaElement = useCallback((): HTMLMediaElement | null => {
-    if (isYoutubePlayback) return null;
-    if (playerMode === 'video' && currentTrack?.videoUrl && videoRef.current) {
-      return videoRef.current;
-    }
+    if (activeAudioKind === 'youtube') return null;
+    if (activeAudioKind === 'video' && videoRef.current) return videoRef.current;
+    if (activeAudioKind === 'plain-audio' && plainAudioRef.current) return plainAudioRef.current;
     return audioRef.current;
-  }, [isYoutubePlayback, playerMode, currentTrack]);
+  }, [activeAudioKind]);
 
   // Wake Lock when watching video
   useEffect(() => {
@@ -656,6 +673,19 @@ export default function App() {
   const nativeSwitchPendingRef = useRef<{ trackId: string; until: number } | null>(null);
   const audioFallbackTriedRef = useRef<Set<string>>(new Set());
   const resolveAttemptedRef = useRef<Set<string>>(new Set());
+  const resolveInFlightRef = useRef<Set<string>>(new Set());
+  const resolveAttemptCountRef = useRef<Map<string, number>>(new Map());
+  const failedUrlsByTrackRef = useRef<Map<string, Set<string>>>(new Map());
+
+  const recordFailedUrl = useCallback((trackId: string, url?: string | null) => {
+    if (!trackId || !url) return;
+    let set = failedUrlsByTrackRef.current.get(trackId);
+    if (!set) {
+      set = new Set<string>();
+      failedUrlsByTrackRef.current.set(trackId, set);
+    }
+    set.add(url.trim());
+  }, []);
 
   const prepareTrackSwitch = useCallback((nextTrackId: string) => {
     playRequestIdRef.current += 1;
@@ -673,23 +703,14 @@ export default function App() {
       hlsRef.current = null;
     }
 
-    const audioEl = audioRef.current;
-    if (audioEl) {
+    for (const el of [audioRef.current, plainAudioRef.current, videoRef.current]) {
+      if (!el) continue;
       try {
-        audioEl.pause();
-        audioEl.currentTime = 0;
-        audioEl.volume = 1;
-      } catch {
-        // ignore
-      }
-    }
-
-    const videoEl = videoRef.current;
-    if (videoEl) {
-      try {
-        videoEl.pause();
-        videoEl.currentTime = 0;
-        videoEl.volume = 1;
+        el.pause();
+        el.currentTime = 0;
+        el.volume = 1;
+        el.removeAttribute('data-sonora-src');
+        el.removeAttribute('data-sonora-track-id');
       } catch {
         // ignore
       }
@@ -930,12 +951,21 @@ export default function App() {
   eqSettingsRef.current = eqSettings;
 
   const tryResolveTrackStream = useCallback(
-    async (track: MediaItem, mode: 'audio' | 'video', reqId: number) => {
+    async (track: MediaItem, mode: 'audio' | 'video', reqId: number, failedUrl?: string) => {
       const key = `${track.id}:${mode}`;
-      if (resolveAttemptedRef.current.has(key)) return;
-      resolveAttemptedRef.current.add(key);
+      if (failedUrl) recordFailedUrl(track.id, failedUrl);
+      if (resolveInFlightRef.current.has(key)) return;
+      const attempts = resolveAttemptCountRef.current.get(key) || 0;
+      if (attempts >= 3) {
+        resolveAttemptedRef.current.add(key);
+        return;
+      }
+      resolveInFlightRef.current.add(key);
+      resolveAttemptCountRef.current.set(key, attempts + 1);
+      if (attempts + 1 >= 3) resolveAttemptedRef.current.add(key);
 
       try {
+        const excludeUrls = Array.from(failedUrlsByTrackRef.current.get(track.id) || []);
         const resolved = await resolveFullMediaForTrack({
           youtubeId: track.youtubeId,
           title: track.title,
@@ -943,9 +973,11 @@ export default function App() {
           sourceUrl: track.sourceUrl || track.audioUrl,
           mode,
           expectedDuration: track.duration,
+          excludeUrls,
         });
         if (reqId !== playRequestIdRef.current) return;
         if (!resolved.url) {
+          resolveAttemptedRef.current.add(key);
           showToast(`No se pudo cargar "${track.title}"`);
           return;
         }
@@ -955,50 +987,51 @@ export default function App() {
             : resolved.url.startsWith('/api/proxy')
               ? resolved.url
               : `/api/proxy?url=${encodeURIComponent(resolved.url)}`;
-        setTracks((prev) =>
-          prev.map((t) =>
-            t.id === track.id
-              ? {
-                  ...t,
-                  audioUrl: mode === 'audio' ? safeUrl : t.audioUrl || safeUrl,
-                  videoUrl: mode === 'video' ? safeUrl : t.videoUrl,
-                  sourceUrl: t.sourceUrl || resolved.url,
-                  isFullTrack: true,
-                }
-              : t
-          )
-        );
-        setQueue((prev) =>
-          prev.map((t) =>
-            t.id === track.id
-              ? {
-                  ...t,
-                  audioUrl: mode === 'audio' ? safeUrl : t.audioUrl || safeUrl,
-                  videoUrl: mode === 'video' ? safeUrl : t.videoUrl,
-                  sourceUrl: t.sourceUrl || resolved.url,
-                  isFullTrack: true,
-                }
-              : t
-          )
-        );
+
+        // Guard against endless loops if resolver hands back a URL already marked as broken
+        const failedSet = failedUrlsByTrackRef.current.get(track.id);
+        if (failedSet && (failedSet.has(resolved.url) || failedSet.has(safeUrl))) {
+          resolveAttemptedRef.current.add(key);
+          showToast(`No se pudo reproducir "${track.title}"`);
+          return;
+        }
+
+        const patchTrack = (t: MediaItem): MediaItem =>
+          t.id === track.id
+            ? {
+                ...t,
+                audioUrl: mode === 'audio' ? safeUrl : t.audioUrl || safeUrl,
+                videoUrl: mode === 'video' ? safeUrl : t.videoUrl,
+                sourceUrl: t.sourceUrl || resolved.url,
+                isFullTrack: true,
+              }
+            : t;
+
+        setTracks((prev) => prev.map(patchTrack));
+        setQueue((prev) => prev.map(patchTrack));
+        setTrendingTracks((prev) => prev.map(patchTrack));
       } catch {
         if (reqId === playRequestIdRef.current) {
           showToast(`Error al reproducir "${track.title}"`);
         }
+      } finally {
+        resolveInFlightRef.current.delete(key);
       }
     },
-    [showToast]
+    [showToast, recordFailedUrl]
   );
 
   // Load Native Android MediaPlayer (background audio) OR HTML5 Audio/Video + HLS.js
   useEffect(() => {
     const audioEl = audioRef.current;
+    const plainEl = plainAudioRef.current;
     const videoEl = videoRef.current;
     const reqId = playRequestIdRef.current;
 
     if (isYoutubePlayback) {
       isNativeAudioActiveRef.current = false;
       audioEl?.pause();
+      plainEl?.pause();
       videoEl?.pause();
       nativeStopAudio();
       return;
@@ -1029,6 +1062,7 @@ export default function App() {
 
     if (canUseNative) {
       audioEl?.pause();
+      plainEl?.pause();
       videoEl?.pause();
       isNativeAudioActiveRef.current = true;
 
@@ -1069,9 +1103,25 @@ export default function App() {
       nativeStopAudio();
     }
 
-    const activeEl: HTMLMediaElement | null = useRealVideoEl ? videoEl : audioEl;
-    const inactiveEl: HTMLMediaElement | null = useRealVideoEl ? audioEl : videoEl;
-    if (inactiveEl) inactiveEl.pause();
+    // Pick the exact right media element:
+    // - audioRef (crossOrigin="anonymous" + Web Audio 10-band EQ) ONLY for confirmed CORS-open streams
+    // - plainAudioRef (NO crossOrigin, NEVER attached to AudioContext) for all other external hosts
+    // This completely prevents permanent CORS poisoning / silence across tracks!
+    const usePlainAudio = !useRealVideoEl && activeAudioKind === 'plain-audio';
+    const activeEl: HTMLMediaElement | null = useRealVideoEl
+      ? videoEl
+      : usePlainAudio
+        ? plainEl
+        : audioEl;
+    for (const other of [audioEl, plainEl, videoEl]) {
+      if (other && other !== activeEl) {
+        try {
+          other.pause();
+        } catch {
+          // ignore
+        }
+      }
+    }
     if (!activeEl) return;
 
     const loadedTrackId = activeEl.getAttribute('data-sonora-track-id');
@@ -1097,11 +1147,8 @@ export default function App() {
       activeEl.setAttribute('data-sonora-track-id', currentTrack.id);
       activeEl.preload = 'auto';
 
-      // Set CORS only for CORS-open streams so third-party hosts don't stall playback
-      const isSameOriginOrLocal =
-        src.startsWith('/') || src.startsWith('blob:') || src.startsWith('data:');
-      const isKnownCorsOpen = /saavncdn\.com|audius\.|archive\.org/i.test(src);
-      if (sonoraDsp.isAttached(activeEl) || isSameOriginOrLocal || isKnownCorsOpen) {
+      // NEVER set crossOrigin on plainAudioRef, and NEVER check sonoraDsp.isAttached() here
+      if (!usePlainAudio && isCorsOpenAudioUrl(src)) {
         activeEl.crossOrigin = 'anonymous';
       } else {
         activeEl.removeAttribute('crossorigin');
@@ -1123,10 +1170,11 @@ export default function App() {
     }
 
     if (isPlaying) {
-      sonoraDsp.resume();
-      // Attach DSP only when AudioContext is running and source is CORS-enabled so audio is never silenced
-      if (activeEl.crossOrigin === 'anonymous' && sonoraDsp.attachElement(activeEl)) {
-        sonoraDsp.applySettings(eqSettingsRef.current);
+      if (!usePlainAudio && activeEl.crossOrigin === 'anonymous') {
+        sonoraDsp.resume();
+        if (sonoraDsp.attachElement(activeEl)) {
+          sonoraDsp.applySettings(eqSettingsRef.current);
+        }
       }
       const playPromise = activeEl.play();
       if (playPromise && typeof playPromise.catch === 'function') {
@@ -1144,7 +1192,7 @@ export default function App() {
     } else {
       activeEl.pause();
     }
-  }, [currentTrack, isYoutubePlayback, playerMode, fullPlayerOpen, isPlaying, tryResolveTrackStream]);
+  }, [currentTrack, isYoutubePlayback, activeAudioKind, playerMode, fullPlayerOpen, isPlaying, tryResolveTrackStream]);
 
   // Wire HTML5 media events + Crossfade + automatic stream recovery
   useEffect(() => {
@@ -1180,46 +1228,71 @@ export default function App() {
     };
 
     const onPlaying = () => {
-      sonoraDsp.resume();
-      if (activeEl.crossOrigin === 'anonymous' && sonoraDsp.attachElement(activeEl)) {
-        sonoraDsp.applySettings(eqSettingsRef.current);
+      if (activeAudioKind === 'cors-audio' && activeEl.crossOrigin === 'anonymous') {
+        sonoraDsp.resume();
+        if (sonoraDsp.attachElement(activeEl)) {
+          sonoraDsp.applySettings(eqSettingsRef.current);
+        }
       }
     };
 
     const onError = () => {
       if (!currentTrack || !isPlayingRef.current) return;
       const failingSrc = activeEl.getAttribute('data-sonora-src') || activeEl.src || '';
-      const attemptKey = `${currentTrack.id}:${failingSrc}`;
+      const attemptKey = `${currentTrack.id}:${activeAudioKind}:${failingSrc}`;
       if (audioFallbackTriedRef.current.has(attemptKey)) return;
       audioFallbackTriedRef.current.add(attemptKey);
 
-      let fallbackUrl = '';
-      if (failingSrc.startsWith('/api/proxy?url=')) {
-        try {
-          fallbackUrl = decodeURIComponent(failingSrc.replace('/api/proxy?url=', ''));
-        } catch {
-          fallbackUrl = '';
-        }
-      } else if (/^https?:\/\//i.test(failingSrc) && !isLocalWebviewWithoutBackend()) {
-        fallbackUrl = `/api/proxy?url=${encodeURIComponent(failingSrc)}`;
-      }
-
-      if (fallbackUrl && fallbackUrl !== failingSrc) {
-        activeEl.setAttribute('data-sonora-src', fallbackUrl);
-        activeEl.src = fallbackUrl;
-        try {
-          activeEl.load();
-        } catch {
-          // ignore
-        }
-        activeEl.play().catch(() => {});
+      // Step 1: If the CORS-attached audio element failed on an external stream, immediately retry on plainAudioRef (zero CORS/AudioContext restrictions)
+      if (
+        activeAudioKind === 'cors-audio' &&
+        /^https?:\/\//i.test(failingSrc) &&
+        plainFallbackKey !== `${currentTrack.id}:${failingSrc}`
+      ) {
+        setPlainFallbackKey(`${currentTrack.id}:${failingSrc}`);
         return;
       }
 
+      // Step 2: Try proxying a direct external stream once on Web preview before re-resolving
+      if (
+        /^https?:\/\//i.test(failingSrc) &&
+        !isLocalWebviewWithoutBackend() &&
+        !failingSrc.startsWith('/api/proxy')
+      ) {
+        const proxyUrl = `/api/proxy?url=${encodeURIComponent(failingSrc)}`;
+        if (!audioFallbackTriedRef.current.has(`${currentTrack.id}:proxy:${proxyUrl}`)) {
+          audioFallbackTriedRef.current.add(`${currentTrack.id}:proxy:${proxyUrl}`);
+          const isVideoMode = playerMode === 'video' && Boolean(currentTrack.videoUrl);
+          const patchProxy = (t: MediaItem): MediaItem =>
+            t.id === currentTrack.id
+              ? {
+                  ...t,
+                  audioUrl: isVideoMode ? t.audioUrl : proxyUrl,
+                  videoUrl: isVideoMode ? proxyUrl : t.videoUrl,
+                }
+              : t;
+          setPlainFallbackKey('');
+          setTracks((prev) => prev.map(patchProxy));
+          setQueue((prev) => prev.map(patchProxy));
+          setTrendingTracks((prev) => prev.map(patchProxy));
+          return;
+        }
+      }
+
+      // Step 3: Record the failing URL (and unwrapped proxy source) and resolve a brand-new working full track
+      recordFailedUrl(currentTrack.id, failingSrc);
+      if (failingSrc.startsWith('/api/proxy?url=')) {
+        try {
+          recordFailedUrl(currentTrack.id, decodeURIComponent(failingSrc.replace('/api/proxy?url=', '')));
+        } catch {
+          // ignore
+        }
+      }
       tryResolveTrackStream(
         currentTrack,
         playerMode === 'video' && currentTrack.videoUrl ? 'video' : 'audio',
-        playRequestIdRef.current
+        playRequestIdRef.current,
+        failingSrc
       );
     };
 
@@ -1228,22 +1301,53 @@ export default function App() {
       handleNext();
     };
 
+    // Stall watchdog: recover automatically if a stream freezes mid-playback without firing error
+    let stallTimer: number | null = null;
+    const clearStallTimer = () => {
+      if (stallTimer !== null) {
+        window.clearTimeout(stallTimer);
+        stallTimer = null;
+      }
+    };
+    const onStallOrWaiting = () => {
+      if (!isPlayingRef.current || !currentTrack) return;
+      clearStallTimer();
+      const capturedReq = playRequestIdRef.current;
+      stallTimer = window.setTimeout(() => {
+        if (!isPlayingRef.current || capturedReq !== playRequestIdRef.current) return;
+        if (activeEl.readyState < 3 && !activeEl.paused) {
+          onError();
+        }
+      }, 9000);
+    };
+
     activeEl.addEventListener('timeupdate', onTimeUpdate);
     activeEl.addEventListener('loadedmetadata', onTimeUpdate);
     activeEl.addEventListener('playing', onPlaying);
+    activeEl.addEventListener('playing', clearStallTimer);
+    activeEl.addEventListener('canplay', clearStallTimer);
+    activeEl.addEventListener('pause', clearStallTimer);
+    activeEl.addEventListener('stalled', onStallOrWaiting);
+    activeEl.addEventListener('waiting', onStallOrWaiting);
     activeEl.addEventListener('error', onError);
     activeEl.addEventListener('ended', onEnded);
 
     return () => {
+      clearStallTimer();
       activeEl.removeEventListener('timeupdate', onTimeUpdate);
       activeEl.removeEventListener('loadedmetadata', onTimeUpdate);
       activeEl.removeEventListener('playing', onPlaying);
+      activeEl.removeEventListener('playing', clearStallTimer);
+      activeEl.removeEventListener('canplay', clearStallTimer);
+      activeEl.removeEventListener('pause', clearStallTimer);
+      activeEl.removeEventListener('stalled', onStallOrWaiting);
+      activeEl.removeEventListener('waiting', onStallOrWaiting);
       activeEl.removeEventListener('error', onError);
       activeEl.removeEventListener('ended', onEnded);
     };
-  }, [getActiveMediaElement, currentTrack, eqSettings.crossfadeSeconds, handleNext, playerMode, tryResolveTrackStream]);
+  }, [getActiveMediaElement, activeAudioKind, plainFallbackKey, currentTrack, eqSettings.crossfadeSeconds, handleNext, playerMode, tryResolveTrackStream, recordFailedUrl]);
 
-  // Media Session API (Lock screen & Bluetooth controls)
+  // Media Session API (Lock screen, Bluetooth & phone headset controls)
   useEffect(() => {
     if (!('mediaSession' in navigator) || !currentTrack) return;
 
@@ -1258,6 +1362,7 @@ export default function App() {
     const handlers: Array<[MediaSessionAction, MediaSessionActionHandler]> = [
       ['play', () => setIsPlaying(true)],
       ['pause', () => setIsPlaying(false)],
+      ['stop', () => setIsPlaying(false)],
       ['previoustrack', handlePrev],
       ['nexttrack', handleNext],
       ['seekto', (details) => { if (details.seekTime != null) handleSeek(details.seekTime); }],
@@ -1338,7 +1443,14 @@ export default function App() {
 
     const offAction = onNativeMediaAction((ev) => {
       const pending = nativeSwitchPendingRef.current;
-      if (pending && Date.now() < pending.until && ev.trackId && ev.trackId !== pending.trackId) {
+      // Only discard stale automatic next/prev emissions; NEVER drop explicit user controls (play/pause/seek/favorite/close)
+      if (
+        (ev.action === 'next' || ev.action === 'prev') &&
+        pending &&
+        Date.now() < pending.until &&
+        ev.trackId &&
+        ev.trackId !== pending.trackId
+      ) {
         return;
       }
       if (ev.action === 'play') setIsPlaying(true);
@@ -1400,8 +1512,50 @@ export default function App() {
       if (Number.isFinite(tick.positionMs)) setCurrentTime(Math.max(0, tick.positionMs / 1000));
       if (Number.isFinite(tick.durationMs) && tick.durationMs > 0) setDuration(tick.durationMs / 1000);
       setIsPlaying(Boolean(tick.isPlaying));
-      if (tick.ended && !hasNativeMediaEngine()) {
-        handleNextRef.current();
+
+      // Keep browser/Bluetooth MediaSession progress bar in sync during native audio playback
+      if ('mediaSession' in navigator && Number.isFinite(tick.durationMs) && tick.durationMs > 0) {
+        try {
+          navigator.mediaSession.setPositionState({
+            duration: tick.durationMs / 1000,
+            playbackRate: tick.isPlaying ? 1 : 0,
+            position: Math.min(Math.max(0, tick.positionMs / 1000), tick.durationMs / 1000),
+          });
+        } catch {
+          // Ignore
+        }
+      }
+
+      // Self-heal expired/broken URLs reported by Android MediaPlayer so playback never stalls
+      if (tick.error && tick.trackId) {
+        const brokenTrack =
+          queueRef.current.find((t) => t.id === tick.trackId) ||
+          tracksRef.current.find((t) => t.id === tick.trackId);
+        if (brokenTrack) {
+          const failedUrl = nativeLoadedUrlRef.current || resolvePlayableUrl(brokenTrack.audioUrl || brokenTrack.videoUrl || '');
+          nativeLoadedTrackIdRef.current = null;
+          nativeLoadedUrlRef.current = null;
+          const tryKey = `${brokenTrack.id}:audio`;
+          if (!resolveAttemptedRef.current.has(tryKey) && (resolveAttemptCountRef.current.get(tryKey) || 0) < 3) {
+            tryResolveTrackStream(brokenTrack, 'audio', playRequestIdRef.current, failedUrl);
+          } else {
+            showToast(`No se pudo cargar "${brokenTrack.title}". Elige otra canción.`);
+          }
+        }
+      }
+
+      // Ensure auto-advance always happens even if native queue didn't contain the next track (e.g. blob/repeat mode)
+      if (tick.ended) {
+        const endedTrackId = tick.trackId || currentTrackIdRef.current;
+        if (!hasNativeMediaEngine()) {
+          handleNextRef.current();
+        } else {
+          window.setTimeout(() => {
+            if (currentTrackIdRef.current === endedTrackId && !isPlayingRef.current) {
+              handleNextRef.current();
+            }
+          }, 700);
+        }
       }
     });
 
@@ -1506,6 +1660,9 @@ export default function App() {
     hasUserPlayedRef.current = true;
     sonoraDsp.resume();
     resolveAttemptedRef.current.delete(`${track.id}:${mode}`);
+    resolveAttemptCountRef.current.delete(`${track.id}:${mode}`);
+    failedUrlsByTrackRef.current.delete(track.id);
+    setPlainFallbackKey('');
     prepareTrackSwitch(track.id);
     setTracks((prev) =>
       prev.some((t) => t.id === track.id)
@@ -2129,6 +2286,9 @@ export default function App() {
       hasUserPlayedRef.current = true;
       sonoraDsp.resume();
       resolveAttemptedRef.current.delete(`${starter.id}:audio`);
+      resolveAttemptCountRef.current.delete(`${starter.id}:audio`);
+      failedUrlsByTrackRef.current.delete(starter.id);
+      setPlainFallbackKey('');
       prepareTrackSwitch(starter.id);
       setTracks((prev) => {
         const existingIds = new Set(prev.map((t) => t.id));
@@ -2168,6 +2328,9 @@ export default function App() {
         hasUserPlayedRef.current = true;
         sonoraDsp.resume();
         resolveAttemptedRef.current.delete(`${resolvedTracks[0].id}:audio`);
+        resolveAttemptCountRef.current.delete(`${resolvedTracks[0].id}:audio`);
+        failedUrlsByTrackRef.current.delete(resolvedTracks[0].id);
+        setPlainFallbackKey('');
         prepareTrackSwitch(resolvedTracks[0].id);
         setQueue(resolvedTracks);
         setCurrentTrackId(resolvedTracks[0].id);
@@ -2236,6 +2399,7 @@ export default function App() {
       </div>
 
       <audio ref={audioRef} preload="auto" playsInline />
+      <audio ref={plainAudioRef} preload="auto" playsInline />
 
       {/* Desktop Left Sidebar */}
       <aside className="hidden lg:flex lg:flex-col lg:w-64 lg:fixed lg:inset-y-0 lg:left-0 lg:z-20 bg-[#0A0A0A]/90 backdrop-blur-md border-r border-white/10 p-5 pb-28 justify-between">
@@ -2489,6 +2653,7 @@ export default function App() {
         currentTime={currentTime}
         duration={duration || currentTrack?.duration || 0}
         playButtonSkinId={appSettings.playButtonSkinId}
+        overlayOpen={searchOverlayOpen || Boolean(detailTrack)}
         onTogglePlay={handleTogglePlay}
         onToggleFavorite={handleToggleFavorite}
         onNext={handleNext}

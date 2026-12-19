@@ -141,6 +141,13 @@ jobs:
                   '                <action android:name="android.intent.action.MEDIA_BUTTON" />\n'
                   '            </intent-filter>\n'
                   '        </service>\n'
+                  '        <receiver\n'
+                  '            android:name="androidx.media.session.MediaButtonReceiver"\n'
+                  '            android:exported="true">\n'
+                  '            <intent-filter>\n'
+                  '                <action android:name="android.intent.action.MEDIA_BUTTON" />\n'
+                  '            </intent-filter>\n'
+                  '        </receiver>\n'
               )
               xml = xml.replace("</application>", svc_xml + "    </application>", 1)
 
@@ -276,7 +283,51 @@ jobs:
                       audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
 
                       mediaSession = new MediaSessionCompat(this, "SonoraMediaSession");
+                      mediaSession.setFlags(
+                          MediaSessionCompat.FLAG_HANDLES_MEDIA_BUTTONS
+                          | MediaSessionCompat.FLAG_HANDLES_TRANSPORT_CONTROLS
+                      );
+                      try {
+                          Intent mediaBtnIntent = new Intent(Intent.ACTION_MEDIA_BUTTON);
+                          mediaBtnIntent.setClass(this, androidx.media.session.MediaButtonReceiver.class);
+                          int mbrFlags = PendingIntent.FLAG_UPDATE_CURRENT;
+                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) mbrFlags |= PendingIntent.FLAG_IMMUTABLE;
+                          PendingIntent mbrPi = PendingIntent.getBroadcast(this, 10, mediaBtnIntent, mbrFlags);
+                          mediaSession.setMediaButtonReceiver(mbrPi);
+                      } catch (Throwable ignored) {}
                       mediaSession.setCallback(new MediaSessionCompat.Callback() {
+                          @Override
+                          public boolean onMediaButtonEvent(Intent mediaButtonEvent) {
+                              if (mediaButtonEvent != null && Intent.ACTION_MEDIA_BUTTON.equals(mediaButtonEvent.getAction())) {
+                                  android.view.KeyEvent ke = mediaButtonEvent.getParcelableExtra(Intent.EXTRA_KEY_EVENT);
+                                  if (ke != null && ke.getAction() == android.view.KeyEvent.ACTION_DOWN) {
+                                      int code = ke.getKeyCode();
+                                      if (code == android.view.KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE || code == android.view.KeyEvent.KEYCODE_HEADSETHOOK) {
+                                          if (curPlaying) handlePause();
+                                          else handleResume();
+                                          return true;
+                                      } else if (code == android.view.KeyEvent.KEYCODE_MEDIA_PLAY) {
+                                          handleResume();
+                                          return true;
+                                      } else if (code == android.view.KeyEvent.KEYCODE_MEDIA_PAUSE) {
+                                          handlePause();
+                                          return true;
+                                      } else if (code == android.view.KeyEvent.KEYCODE_MEDIA_NEXT) {
+                                          handleNext();
+                                          return true;
+                                      } else if (code == android.view.KeyEvent.KEYCODE_MEDIA_PREVIOUS) {
+                                          handlePrev();
+                                          return true;
+                                      } else if (code == android.view.KeyEvent.KEYCODE_MEDIA_STOP) {
+                                          SonoraNativePlugin.emitMediaAction("pause", curPositionMs, curTrackId);
+                                          handlePause();
+                                          return true;
+                                      }
+                                  }
+                              }
+                              return super.onMediaButtonEvent(mediaButtonEvent);
+                          }
+
                           @Override
                           public void onPlay() {
                               handleResume();
@@ -399,13 +450,22 @@ jobs:
                   } else if (ACTION_CLOSE.equals(action)) {
                       SonoraNativePlugin.emitMediaAction("close", -1L, curTrackId);
                       stopPlaybackService();
+                  } else if (Intent.ACTION_MEDIA_BUTTON.equals(action) && mediaSession != null) {
+                      androidx.media.session.MediaButtonReceiver.handleIntent(mediaSession, intent);
                   }
                   } catch (Throwable ignored) {}
                   return curPlaying ? START_STICKY : START_NOT_STICKY;
               }
 
-              private void startNativeAudio(final String urlStr) {
-                  if (urlStr == null || urlStr.isEmpty()) return;
+              private void startNativeAudio(final String rawUrlStr) {
+                  startNativeAudioInternal(rawUrlStr, false);
+              }
+
+              private void startNativeAudioInternal(final String rawUrlStr, final boolean useAltDataSource) {
+                  if (rawUrlStr == null || rawUrlStr.isEmpty()) return;
+                  final String urlStr = rawUrlStr.startsWith("http://") && rawUrlStr.contains("saavncdn.com")
+                      ? "https://" + rawUrlStr.substring(7)
+                      : rawUrlStr;
                   final int gen = ++playGeneration;
                   final String targetTrackId = curTrackId;
                   releaseMediaPlayer();
@@ -431,17 +491,22 @@ jobs:
                               .build()
                       );
 
-                      if (urlStr.startsWith("content://") || urlStr.startsWith("file://")) {
+                      final boolean isLocal = urlStr.startsWith("content://") || urlStr.startsWith("file://");
+                      final boolean isYoutubeCdn = urlStr.contains("googlevideo.com");
+                      if (isLocal) {
                           mp.setDataSource(getApplicationContext(), Uri.parse(urlStr));
+                      } else if (isYoutubeCdn && !useAltDataSource) {
+                          Map<String, String> headers = new HashMap<>();
+                          headers.put("Accept", "*/*");
+                          headers.put("User-Agent", "com.google.android.youtube/19.45.4 (Linux; U; Android 14)");
+                          mp.setDataSource(getApplicationContext(), Uri.parse(urlStr), headers);
+                      } else if (!useAltDataSource) {
+                          // Clean direct URI avoids CDN rejections from synthetic Connection/User-Agent headers
+                          mp.setDataSource(urlStr);
                       } else {
                           Map<String, String> headers = new HashMap<>();
                           headers.put("Accept", "*/*");
-                          headers.put("Connection", "keep-alive");
-                          if (urlStr.contains("googlevideo.com")) {
-                              headers.put("User-Agent", "com.google.android.youtube/19.45.4 (Linux; U; Android 14)");
-                          } else {
-                              headers.put("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/124.0.0.0 Mobile Safari/537.36");
-                          }
+                          headers.put("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/124.0.0.0 Mobile Safari/537.36");
                           mp.setDataSource(getApplicationContext(), Uri.parse(urlStr), headers);
                       }
 
@@ -492,19 +557,44 @@ jobs:
                           if (gen != playGeneration || mediaPlayer != errMp) {
                               return true;
                           }
+                          if (!isLocal && !useAltDataSource && !playerPrepared) {
+                              startNativeAudioInternal(urlStr, true);
+                              return true;
+                          }
                           curPlaying = false;
                           stopTicker();
+                          releaseMediaPlayer();
                           SonoraNativePlugin.emitPlaybackTick(targetTrackId, curPositionMs, curDurationMs, false, curFavorite, false, "Error audio " + what);
                           updatePlaybackState();
                           showOrUpdateNotification();
                           return true;
                       });
 
+                      // Timeout guard: if a remote stream stalls silently during prepareAsync(), release and notify JS to recover
+                      tickHandler.postDelayed(() -> {
+                          if (gen == playGeneration && nativeAudioActive && !playerPrepared && curPlaying) {
+                              if (!isLocal && !useAltDataSource) {
+                                  startNativeAudioInternal(urlStr, true);
+                                  return;
+                              }
+                              curPlaying = false;
+                              releaseMediaPlayer();
+                              SonoraNativePlugin.emitPlaybackTick(targetTrackId, curPositionMs, curDurationMs, false, curFavorite, false, "Tiempo agotado");
+                              updatePlaybackState();
+                              showOrUpdateNotification();
+                          }
+                      }, 15000L);
+
                       mp.prepareAsync();
                   } catch (Exception e) {
                       if (gen != playGeneration) return;
+                      if (!useAltDataSource && !rawUrlStr.startsWith("content://") && !rawUrlStr.startsWith("file://")) {
+                          startNativeAudioInternal(urlStr, true);
+                          return;
+                      }
                       nativeAudioActive = false;
                       curPlaying = false;
+                      releaseMediaPlayer();
                       SonoraNativePlugin.emitPlaybackTick(targetTrackId, 0L, curDurationMs, false, curFavorite, false, e.getMessage());
                   }
               }
@@ -1991,6 +2081,9 @@ jobs:
                       registerPlugin(SonoraNativePlugin.class);
                   } catch (Throwable ignored) {}
                   super.onCreate(savedInstanceState);
+                  try {
+                      setVolumeControlStream(android.media.AudioManager.STREAM_MUSIC);
+                  } catch (Throwable ignored) {}
                   configureWebView();
                   try {
                       new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> {
@@ -1999,6 +2092,35 @@ jobs:
                           }
                       }, 1200L);
                   } catch (Throwable ignored) {}
+              }
+
+              @Override
+              public boolean onKeyDown(int keyCode, android.view.KeyEvent event) {
+                  try {
+                      if (keyCode == android.view.KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE ||
+                          keyCode == android.view.KeyEvent.KEYCODE_HEADSETHOOK ||
+                          keyCode == android.view.KeyEvent.KEYCODE_MEDIA_PLAY ||
+                          keyCode == android.view.KeyEvent.KEYCODE_MEDIA_PAUSE ||
+                          keyCode == android.view.KeyEvent.KEYCODE_MEDIA_NEXT ||
+                          keyCode == android.view.KeyEvent.KEYCODE_MEDIA_PREVIOUS ||
+                          keyCode == android.view.KeyEvent.KEYCODE_MEDIA_STOP) {
+                          android.content.Intent i = new android.content.Intent(this, SonoraMediaService.class);
+                          if (keyCode == android.view.KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE || keyCode == android.view.KeyEvent.KEYCODE_HEADSETHOOK) {
+                              i.setAction(SonoraMediaService.ACTION_PLAY_PAUSE);
+                          } else if (keyCode == android.view.KeyEvent.KEYCODE_MEDIA_PLAY) {
+                              i.setAction(SonoraMediaService.ACTION_RESUME);
+                          } else if (keyCode == android.view.KeyEvent.KEYCODE_MEDIA_PAUSE || keyCode == android.view.KeyEvent.KEYCODE_MEDIA_STOP) {
+                              i.setAction(SonoraMediaService.ACTION_PAUSE);
+                          } else if (keyCode == android.view.KeyEvent.KEYCODE_MEDIA_NEXT) {
+                              i.setAction(SonoraMediaService.ACTION_NEXT);
+                          } else if (keyCode == android.view.KeyEvent.KEYCODE_MEDIA_PREVIOUS) {
+                              i.setAction(SonoraMediaService.ACTION_PREV);
+                          }
+                          startService(i);
+                          return true;
+                      }
+                  } catch (Throwable ignored) {}
+                  return super.onKeyDown(keyCode, event);
               }
 
               @Override

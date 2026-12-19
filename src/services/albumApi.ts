@@ -228,9 +228,14 @@ export async function fetchAlbumTracks(album: AlbumSummary): Promise<AlbumTrack[
         if (songs.length > 0) {
           return songs
             .map((s, idx) => {
-              const dls = s.downloadUrl || [];
-              const bestDl = dls[dls.length - 1];
-              const audioUrl = bestDl?.url || bestDl?.link || '';
+              const dls = (s.downloadUrl || []) as Array<{ url?: string; link?: string; quality?: string }>;
+              const audioUrl = dls
+                .map((d) => ({
+                  url: (d?.url || d?.link || '').trim().replace(/^http:\/\/([^\s/]*saavncdn\.com)/i, 'https://$1'),
+                  kbps: parseInt(String(d?.quality || '').replace(/\D+/g, ''), 10) || 0,
+                }))
+                .filter((c) => /^https?:\/\//i.test(c.url))
+                .sort((a, b) => b.kbps - a.kbps)[0]?.url || '';
               const imgs = s.image || [];
               const bestImg = imgs[imgs.length - 1];
               const artistName =
@@ -281,9 +286,14 @@ export async function fetchAlbumTracks(album: AlbumSummary): Promise<AlbumTrack[
         if (songs.length > 0) {
           return songs
             .map((s, idx) => {
-              const dls = s.downloadUrl || [];
-              const bestDl = dls[dls.length - 1];
-              const audioUrl = bestDl?.link || bestDl?.url || '';
+              const dls = (s.downloadUrl || []) as Array<{ url?: string; link?: string; quality?: string }>;
+              const audioUrl = dls
+                .map((d) => ({
+                  url: (d?.link || d?.url || '').trim().replace(/^http:\/\/([^\s/]*saavncdn\.com)/i, 'https://$1'),
+                  kbps: parseInt(String(d?.quality || '').replace(/\D+/g, ''), 10) || 0,
+                }))
+                .filter((c) => /^https?:\/\//i.test(c.url))
+                .sort((a, b) => b.kbps - a.kbps)[0]?.url || '';
               const imgs = s.image || [];
               const bestImg = imgs[imgs.length - 1];
               return {

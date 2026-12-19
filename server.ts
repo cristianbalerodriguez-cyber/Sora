@@ -1209,11 +1209,12 @@ async function startServer() {
 
   // Resolve ANY track (Apple Music / Deezer / Album / YouTube) to its best FULL-LENGTH audio or video stream
   app.post('/api/resolve-full-track', async (req, res) => {
-    const { title, artist, mode = 'audio', youtubeId } = req.body as {
+    const { title, artist, mode = 'audio', youtubeId, expectedDuration } = req.body as {
       title?: string;
       artist?: string;
       mode?: 'audio' | 'video';
       youtubeId?: string;
+      expectedDuration?: number;
     };
 
     if (youtubeId) {
@@ -1225,48 +1226,128 @@ async function startServer() {
       }
     }
 
-    const q = `${artist || ''} ${title || ''}`
-      .replace(/\((official|video|audio|lyrics?|hd|4k|en vivo|live|remastered)[^)]*\)/gi, '')
-      .replace(/\[(official|video|audio|lyrics?|hd|4k)[^\]]*\]/gi, '')
+    const cleanTitle = (title || '')
+      .replace(/\((official|video|audio|lyrics?|hd|4k|en vivo|live|remastered|feat\.?[^)]*|ft\.?[^)]*)[^)]*\)/gi, '')
+      .replace(/\[(official|video|audio|lyrics?|hd|4k|feat\.?[^\]]*|ft\.?[^\]]*)[^\]]*\]/gi, '')
+      .replace(/[-|&]+/g, ' ')
       .replace(/\s+/g, ' ')
       .trim();
+    const rawArtist = (artist || '')
+      .replace(/\s*(vevo|official|music|topic)\s*$/i, '')
+      .trim();
+    const primaryArtist = rawArtist
+      .split(/\s*(?:&|,|\/|\bfeat\.?\b|\bft\.?\b|\bwith\b|\bx\b)\s*/i)[0]
+      .replace(/\s+/g, ' ')
+      .trim();
+
+    const qPrimary = `${cleanTitle} ${primaryArtist}`.trim();
+    const qFull = `${rawArtist.replace(/[&,]+/g, ' ')} ${cleanTitle}`.replace(/\s+/g, ' ').trim();
+    const q = qPrimary || qFull;
 
     if (!q) {
       res.json({ url: '', isFullTrack: false, alternatives: [] });
       return;
     }
 
-    const [studio, audius, archive, ytList] = await Promise.all([
-      searchStudioFull(q),
+    const normText = (s: string) =>
+      (s || '')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase();
+    const stopWords = new Set(['the', 'and', 'feat', 'ft', 'de', 'la', 'el', 'del', 'los', 'las', 'en', 'con', 'official', 'video', 'audio', 'music']);
+    const tokenize = (s: string) =>
+      normText(s)
+        .split(/[^a-z0-9]+/)
+        .filter((w) => w.length >= 2 && !stopWords.has(w));
+    const titleWords = tokenize(cleanTitle);
+    const artistWords = tokenize(rawArtist);
+    const matchScore = (cand: MultiSourceResult): number => {
+      const hay = normText(`${cand.title} ${cand.artist}`);
+      let titleHits = 0;
+      let artistHits = 0;
+      for (const w of titleWords) {
+        if (hay.includes(w)) titleHits += 1;
+      }
+      for (const w of artistWords) {
+        if (hay.includes(w)) artistHits += 1;
+      }
+      if (titleWords.length > 0 && titleHits === 0) return -200;
+      if (artistWords.length > 0 && artistHits === 0 && titleHits < titleWords.length) return -120;
+      let score = titleHits * 25 + artistHits * 18;
+      if (cand.isFullTrack) score += 100;
+      if (cand.sourceApp === 'Estudio 320k') score += 45;
+      if (cand.sourceApp === 'YouTube') score += 20;
+      if (cand.duration > 0 && cand.duration <= 35) score -= 120;
+      if (expectedDuration && expectedDuration > 60 && cand.duration > 0) {
+        const diff = Math.abs(cand.duration - expectedDuration);
+        if (diff <= 8) score += 40;
+        else if (diff <= 25) score += 20;
+        else if (diff > 180) score -= 35;
+      }
+      if (/cover|karaoke|instrumental|reaction|parody|1\s*hora|1\s*hour|loop/i.test(normText(cand.title))) {
+        if (!/cover|karaoke|instrumental|reaction|parody/i.test(normText(cleanTitle))) {
+          score -= 80;
+        }
+      }
+      return score;
+    };
+
+    const [studioPrimary, audius, archive, ytList] = await Promise.all([
+      searchStudioFull(qPrimary || q),
       searchAudius(q),
       searchArchive(q),
       searchYoutube(q),
     ]);
 
+    let studio = [...studioPrimary];
+    const hasMatchingStudio = (list: MultiSourceResult[]) =>
+      list.some((item) => item.isFullTrack && Boolean(item.audioStreamUrl) && matchScore(item) >= 120);
+
+    if (!hasMatchingStudio(studio) && cleanTitle && cleanTitle !== qPrimary) {
+      const studioTitleOnly = await searchStudioFull(cleanTitle);
+      const seenIds = new Set(studio.map((s) => s.id));
+      for (const s of studioTitleOnly) {
+        if (!seenIds.has(s.id)) {
+          seenIds.add(s.id);
+          studio.push(s);
+        }
+      }
+    }
+
+    const candidates = [...studio, ...audius, ...archive, ...ytList].sort(
+      (a, b) => matchScore(b) - matchScore(a)
+    );
+
     if (mode === 'video') {
-      const directVid = archive.find((a) => a.hasVideo && a.videoStreamUrl);
+      const directVid = archive.find((a) => a.hasVideo && a.videoStreamUrl && matchScore(a) >= 120);
       if (directVid?.videoStreamUrl) {
-        res.json({ url: directVid.videoStreamUrl, isFullTrack: true, resolvedSource: 'Internet Archive', alternatives: [...archive, ...ytList].slice(0, 10) });
+        res.json({ url: directVid.videoStreamUrl, isFullTrack: true, resolvedSource: 'Internet Archive', alternatives: candidates.slice(0, 10) });
         return;
       }
       for (const yt of ytList.slice(0, 3)) {
         if (!yt.youtubeId) continue;
         const direct = await tryExtractYoutubeDirect(yt.youtubeId);
         if (direct?.videoUrl) {
-          res.json({ url: direct.videoUrl, isFullTrack: true, resolvedSource: 'YouTube Video Completo', duration: yt.duration, alternatives: ytList.slice(0, 10) });
+          res.json({ url: direct.videoUrl, isFullTrack: true, resolvedSource: 'YouTube Video Completo', duration: yt.duration, alternatives: candidates.slice(0, 10) });
           return;
         }
       }
     }
 
-    const bestAudio = [...studio, ...audius, ...archive].find((a) => a.isFullTrack && a.audioStreamUrl);
+    const bestAudio = candidates.find(
+      (a) =>
+        a.isFullTrack &&
+        Boolean(a.audioStreamUrl) &&
+        matchScore(a) >= 120 &&
+        (a.duration === 0 || a.duration > 35)
+    );
     if (bestAudio?.audioStreamUrl) {
       res.json({
         url: bestAudio.audioStreamUrl,
         isFullTrack: true,
         resolvedSource: bestAudio.sourceApp,
         duration: bestAudio.duration,
-        alternatives: [...studio, ...audius, ...archive, ...ytList].slice(0, 10),
+        alternatives: candidates.slice(0, 10),
       });
       return;
     }
@@ -1276,12 +1357,12 @@ async function startServer() {
       const direct = await tryExtractYoutubeDirect(yt.youtubeId);
       const picked = mode === 'video' ? direct?.videoUrl || direct?.audioUrl : direct?.audioUrl || direct?.videoUrl;
       if (picked) {
-        res.json({ url: picked, isFullTrack: true, resolvedSource: 'YouTube Completo', duration: yt.duration, alternatives: ytList.slice(0, 10) });
+        res.json({ url: picked, isFullTrack: true, resolvedSource: 'YouTube Completo', duration: yt.duration, alternatives: candidates.slice(0, 10) });
         return;
       }
     }
 
-    res.json({ url: '', isFullTrack: false, alternatives: [...studio, ...audius, ...archive, ...ytList].slice(0, 10) });
+    res.json({ url: '', isFullTrack: false, alternatives: candidates.slice(0, 10) });
   });
 
   // Sonora Vault Endpoints: persistent special archive folder (sonora_vault/) & portable .sonorapack

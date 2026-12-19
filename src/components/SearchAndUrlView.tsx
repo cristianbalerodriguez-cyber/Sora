@@ -328,13 +328,15 @@ export const SearchAndUrlView: React.FC<SearchAndUrlViewProps> = ({
 
   const convertResultToMediaItem = (item: MultiSourceResult): MediaItem => {
     const directMode = isLocalWebviewWithoutBackend();
+    const isDirectCorsAudio = Boolean(item.audioStreamUrl && /saavncdn\.com/i.test(item.audioStreamUrl));
     const playableAudio = item.audioStreamUrl
-      ? directMode
+      ? directMode || isDirectCorsAudio
         ? item.audioStreamUrl
         : `/api/proxy?url=${encodeURIComponent(item.audioStreamUrl)}`
       : '';
+    const isDirectCorsVideo = Boolean(item.videoStreamUrl && /saavncdn\.com/i.test(item.videoStreamUrl));
     const playableVideo = item.videoStreamUrl
-      ? directMode
+      ? directMode || isDirectCorsVideo
         ? item.videoStreamUrl
         : `/api/proxy?url=${encodeURIComponent(item.videoStreamUrl)}`
       : undefined;

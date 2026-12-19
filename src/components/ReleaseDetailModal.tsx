@@ -68,7 +68,7 @@ export const ReleaseDetailModal: React.FC<ReleaseDetailModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-[50] flex flex-col overflow-y-auto bg-[#121212]"
+      className="fixed inset-0 z-[46] flex flex-col overflow-y-auto bg-[#121212]"
       aria-label={`Detalles de ${track.title}`}
     >
       {/* Atmospheric tinted top section matching Spotify single/album header */}

@@ -96,6 +96,21 @@ function classifyYoutubeVersion(title: string): string {
  * Mirror 1: jiosaavn-api-privatecvc2.vercel.app (.link schema)
  * Mirror 2: saavn.sumit.co (.url schema)
  */
+function pickBestSaavnAudio(dls?: Array<{ link?: string; url?: string; quality?: string }>): string {
+  if (!Array.isArray(dls) || dls.length === 0) return '';
+  const normalize = (u: string) =>
+    u.trim().replace(/^http:\/\/([^\s/]*saavncdn\.com)/i, 'https://$1');
+  const candidates = dls
+    .map((d) => ({
+      url: normalize(d?.url || d?.link || ''),
+      kbps: parseInt(String(d?.quality || '').replace(/\D+/g, ''), 10) || 0,
+    }))
+    .filter((c) => /^https?:\/\//i.test(c.url));
+  if (candidates.length === 0) return '';
+  candidates.sort((a, b) => b.kbps - a.kbps);
+  return candidates[0].url;
+}
+
 async function searchStudioFullClient(q: string): Promise<MultiSourceResult[]> {
   const results: MultiSourceResult[] = [];
   const seen = new Set<string>();
@@ -157,9 +172,7 @@ async function searchStudioFullClient(q: string): Promise<MultiSourceResult[]> {
           };
         };
         for (const s of data.data?.results || []) {
-          const dls = s.downloadUrl || [];
-          const bestDl = dls[dls.length - 1];
-          const bestAudio = bestDl?.link || bestDl?.url || '';
+          const bestAudio = pickBestSaavnAudio(s.downloadUrl);
           const imgs = s.image || [];
           const bestImg = imgs[imgs.length - 1];
           const bestCover = bestImg?.link || bestImg?.url || '';
@@ -202,9 +215,7 @@ async function searchStudioFullClient(q: string): Promise<MultiSourceResult[]> {
           };
         };
         for (const s of data.data?.results || []) {
-          const dls = s.downloadUrl || [];
-          const bestDl = dls[dls.length - 1];
-          const bestAudio = bestDl?.url || bestDl?.link || '';
+          const bestAudio = pickBestSaavnAudio(s.downloadUrl);
           const imgs = s.image || [];
           const bestImg = imgs[imgs.length - 1];
           const bestCover = bestImg?.url || bestImg?.link || '';
@@ -448,9 +459,11 @@ async function searchArchiveClient(q: string): Promise<MultiSourceResult[]> {
           const metaResp = await fetchWithTimeout(`https://archive.org/metadata/${doc.identifier}`, {}, 4500);
           if (!metaResp.ok) return null;
           const meta = (await metaResp.json()) as {
-            files?: Array<{ name: string; length?: string }>;
+            files?: Array<{ name: string; length?: string; private?: string | boolean }>;
           };
-          const files = meta.files || [];
+          const files = (meta.files || []).filter(
+            (f) => f && f.private !== 'true' && f.private !== true
+          );
           const videoFile = files.find((f) => /\.(mp4|webm)$/i.test(f.name));
           const audioFile = files.find((f) => /\.(mp3|ogg|flac|m4a|wav)$/i.test(f.name));
           const chosen = videoFile || audioFile;
@@ -542,20 +555,26 @@ export interface FullMediaResolution {
   alternatives: MultiSourceResult[];
 }
 
-function cleanTrackQuery(title: string, artist: string): string {
-  const cleanedTitle = (title || '')
-    .replace(/\((official|video|audio|lyrics?|hd|4k|en vivo|live|remastered|feat\.?[^)]*)[^)]*\)/gi, '')
-    .replace(/\[(official|video|audio|lyrics?|hd|4k)[^\]]*\]/gi, '')
-    .replace(/[-|]+/g, ' ')
+function getPrimaryArtist(artist: string): string {
+  return (artist || '')
+    .replace(/\s*(vevo|official|music|topic)\s*$/i, '')
+    .split(/\s*(?:&|,|\/|\bfeat\.?\b|\bft\.?\b|\bwith\b|\bx\b)\s*/i)[0]
     .replace(/\s+/g, ' ')
     .trim();
-  const cleanedArtist = (artist || '')
-    .replace(/\s*(vevo|official|music|topic)\s*$/i, '')
+}
+
+function cleanTrackQuery(title: string, artist: string): string {
+  const cleanedTitle = (title || '')
+    .replace(/\((official|video|audio|lyrics?|hd|4k|en vivo|live|remastered|feat\.?[^)]*|ft\.?[^)]*)[^)]*\)/gi, '')
+    .replace(/\[(official|video|audio|lyrics?|hd|4k|feat\.?[^\]]*|ft\.?[^\]]*)[^\]]*\]/gi, '')
+    .replace(/[-|&]+/g, ' ')
+    .replace(/\s+/g, ' ')
     .trim();
-  if (cleanedArtist && !cleanedTitle.toLowerCase().includes(cleanedArtist.toLowerCase())) {
-    return `${cleanedArtist} ${cleanedTitle}`.trim();
+  const primaryArtist = getPrimaryArtist(artist);
+  if (primaryArtist && !cleanedTitle.toLowerCase().includes(primaryArtist.toLowerCase())) {
+    return `${cleanedTitle} ${primaryArtist}`.trim();
   }
-  return cleanedTitle || cleanedArtist;
+  return cleanedTitle || primaryArtist;
 }
 
 function countWordMatches(item: MultiSourceResult, targetTitle: string, targetArtist: string): number {
@@ -695,16 +714,25 @@ export async function resolveYoutubeSmart(
   let fullTracks = [...studio, ...ytSearch, ...audius, ...archive].filter((item) =>
     isStrictFullOriginal(item, fullQuery)
   );
-  if (fullTracks.length === 0 && titleOnlyQuery && titleOnlyQuery !== fullQuery) {
+  const hasStudioMatch = fullTracks.some(
+    (item) => item.sourceApp === 'Estudio 320k' && Boolean(item.audioStreamUrl) && countWordMatches(item, title, artist) >= 2
+  );
+  if ((!hasStudioMatch || fullTracks.length === 0) && titleOnlyQuery && titleOnlyQuery !== fullQuery) {
     const [s2, y2, a2, ar2] = await Promise.all([
       searchStudioFullClient(titleOnlyQuery),
-      searchYoutubeViaPipedClient(titleOnlyQuery),
-      searchAudiusClient(titleOnlyQuery),
-      searchArchiveClient(titleOnlyQuery),
+      fullTracks.length === 0 ? searchYoutubeViaPipedClient(titleOnlyQuery) : Promise.resolve([]),
+      fullTracks.length === 0 ? searchAudiusClient(titleOnlyQuery) : Promise.resolve([]),
+      fullTracks.length === 0 ? searchArchiveClient(titleOnlyQuery) : Promise.resolve([]),
     ]);
-    fullTracks = [...s2, ...y2, ...a2, ...ar2].filter((item) =>
+    const merged = [...fullTracks, ...s2, ...y2, ...a2, ...ar2].filter((item) =>
       isStrictFullOriginal(item, titleOnlyQuery)
     );
+    const seenIds = new Set<string>();
+    fullTracks = merged.filter((m) => {
+      if (seenIds.has(m.id)) return false;
+      seenIds.add(m.id);
+      return true;
+    });
   }
 
   // Score best full original tracks first
@@ -731,6 +759,7 @@ export async function resolveFullMediaForTrack(opts: {
   sourceUrl?: string;
   mode: 'audio' | 'video';
   expectedDuration?: number;
+  excludeUrls?: string[];
 }): Promise<{
   url: string;
   userAgent?: string;
@@ -739,13 +768,37 @@ export async function resolveFullMediaForTrack(opts: {
   duration?: number;
   alternatives: MultiSourceResult[];
 }> {
-  const { youtubeId, title, artist, sourceUrl, mode, expectedDuration } = opts;
+  const { youtubeId, title, artist, sourceUrl, mode, expectedDuration, excludeUrls = [] } = opts;
+
+  const unwrapProxy = (u?: string | null) => {
+    if (!u) return '';
+    if (u.startsWith('/api/proxy?url=')) {
+      try {
+        return decodeURIComponent(u.replace('/api/proxy?url=', ''));
+      } catch {
+        return u;
+      }
+    }
+    return u;
+  };
+  const excludedSet = new Set<string>();
+  for (const raw of excludeUrls) {
+    if (!raw) continue;
+    excludedSet.add(raw.trim());
+    const unwrapped = unwrapProxy(raw.trim());
+    if (unwrapped) excludedSet.add(unwrapped);
+  }
+  const isExcluded = (u?: string | null) => {
+    if (!u) return true;
+    const trimmed = u.trim();
+    return excludedSet.has(trimmed) || excludedSet.has(unwrapProxy(trimmed));
+  };
 
   // 1. Direct YouTube videoId extraction
   if (youtubeId) {
     const ytRes = await resolveYoutubeSmart(youtubeId, title, artist);
     const ytDirect = mode === 'video' ? ytRes.videoUrl || ytRes.audioUrl : ytRes.audioUrl || ytRes.videoUrl;
-    if (ytRes.directYoutube && ytDirect) {
+    if (ytRes.directYoutube && ytDirect && !isExcluded(ytDirect)) {
       return {
         url: ytDirect,
         userAgent: ytRes.userAgent,
@@ -755,12 +808,16 @@ export async function resolveFullMediaForTrack(opts: {
         alternatives: [],
       };
     }
-    // Check if alternatives contain a direct full-length track
-    const directFull = ytRes.alternatives.find((a) =>
-      mode === 'video'
-        ? a.isFullTrack && a.hasVideo && Boolean(a.videoStreamUrl)
-        : a.isFullTrack && Boolean(a.audioStreamUrl)
-    );
+    // Check if alternatives contain a direct full-length track not previously excluded
+    const directFull = ytRes.alternatives.find((a) => {
+      const candidateUrl = mode === 'video' ? a.videoStreamUrl || a.audioStreamUrl : a.audioStreamUrl;
+      return (
+        a.isFullTrack &&
+        Boolean(candidateUrl) &&
+        !isExcluded(candidateUrl) &&
+        (mode !== 'video' || a.hasVideo || Boolean(a.audioStreamUrl))
+      );
+    });
     if (directFull) {
       return {
         url: (mode === 'video' ? directFull.videoStreamUrl || directFull.audioStreamUrl : directFull.audioStreamUrl) || '',
@@ -775,7 +832,7 @@ export async function resolveFullMediaForTrack(opts: {
     if (altYt?.youtubeId) {
       const altDirect = await nativeResolveYoutube(altYt.youtubeId);
       const picked = mode === 'video' ? altDirect?.videoUrl || altDirect?.audioUrl : altDirect?.audioUrl || altDirect?.videoUrl;
-      if (picked) {
+      if (picked && !isExcluded(picked)) {
         return {
           url: picked,
           userAgent: altDirect?.userAgent,
@@ -802,7 +859,7 @@ export async function resolveFullMediaForTrack(opts: {
       );
       if (resp.ok) {
         const data = await resp.json();
-        if (data?.url && data?.isFullTrack) {
+        if (data?.url && data?.isFullTrack && !isExcluded(data.url)) {
           return {
             url: data.url,
             userAgent: data.userAgent,
@@ -811,6 +868,23 @@ export async function resolveFullMediaForTrack(opts: {
             duration: data.duration,
             alternatives: Array.isArray(data.alternatives) ? data.alternatives : [],
           };
+        }
+        // If the backend's primary url already failed, check its alternatives immediately
+        if (Array.isArray(data?.alternatives)) {
+          const altPick = (data.alternatives as MultiSourceResult[]).find((a) => {
+            const candidateUrl = mode === 'video' ? a.videoStreamUrl || a.audioStreamUrl : a.audioStreamUrl;
+            return a.isFullTrack && Boolean(candidateUrl) && !isPreviewUrl(candidateUrl) && !isExcluded(candidateUrl);
+          });
+          if (altPick) {
+            const pickedUrl = (mode === 'video' ? altPick.videoStreamUrl || altPick.audioStreamUrl : altPick.audioStreamUrl) || '';
+            return {
+              url: pickedUrl,
+              isFullTrack: true,
+              resolvedSource: altPick.sourceApp,
+              duration: altPick.duration,
+              alternatives: data.alternatives,
+            };
+          }
         }
       }
     } catch {
@@ -829,22 +903,36 @@ export async function resolveFullMediaForTrack(opts: {
   ]);
 
   let pool = [...studioList, ...ytList, ...audiusList, ...archiveList];
-  if (pool.length === 0 && shortQuery && shortQuery !== fullQuery) {
-    const [y2, s2, a2, ar2] = await Promise.all([
-      searchYoutubeViaPipedClient(shortQuery),
+  const hasGoodStudioAudio = pool.some(
+    (c) =>
+      c.sourceApp === 'Estudio 320k' &&
+      c.isFullTrack &&
+      Boolean(c.audioStreamUrl) &&
+      !isExcluded(c.audioStreamUrl) &&
+      countWordMatches(c, title, artist) >= 2
+  );
+  if ((!hasGoodStudioAudio || pool.length === 0) && shortQuery && shortQuery !== fullQuery) {
+    const [s2, y2, a2, ar2] = await Promise.all([
       searchStudioFullClient(shortQuery),
-      searchAudiusClient(shortQuery),
-      searchArchiveClient(shortQuery),
+      pool.length === 0 ? searchYoutubeViaPipedClient(shortQuery) : Promise.resolve([]),
+      pool.length === 0 ? searchAudiusClient(shortQuery) : Promise.resolve([]),
+      pool.length === 0 ? searchArchiveClient(shortQuery) : Promise.resolve([]),
     ]);
-    pool = [...s2, ...y2, ...a2, ...ar2];
+    const seenIds = new Set(pool.map((p) => p.id));
+    for (const item of [...s2, ...y2, ...a2, ...ar2]) {
+      if (!seenIds.has(item.id)) {
+        seenIds.add(item.id);
+        pool.push(item);
+      }
+    }
   }
 
   pool.sort((a, b) => scoreCandidate(b, title, artist, expectedDuration) - scoreCandidate(a, title, artist, expectedDuration));
 
   // If video requested, try YouTube video candidates first so user gets FULL video (not just audio!)
   if (mode === 'video') {
-    for (const candidate of pool.filter((c) => c.hasVideo && c.isFullTrack).slice(0, 3)) {
-      if (candidate.videoStreamUrl && !isPreviewUrl(candidate.videoStreamUrl)) {
+    for (const candidate of pool.filter((c) => c.hasVideo && c.isFullTrack).slice(0, 4)) {
+      if (candidate.videoStreamUrl && !isPreviewUrl(candidate.videoStreamUrl) && !isExcluded(candidate.videoStreamUrl)) {
         return {
           url: candidate.videoStreamUrl,
           isFullTrack: true,
@@ -855,7 +943,7 @@ export async function resolveFullMediaForTrack(opts: {
       }
       if (candidate.youtubeId) {
         const res = await nativeResolveYoutube(candidate.youtubeId);
-        if (res?.videoUrl) {
+        if (res?.videoUrl && !isExcluded(res.videoUrl)) {
           return {
             url: res.videoUrl,
             userAgent: res.userAgent,
@@ -869,21 +957,25 @@ export async function resolveFullMediaForTrack(opts: {
     }
   }
 
-  // Audio mode (or fallback if no full video found): check relevant direct Studio 320k / Audius / Archive first
+  // Prefer verified reliable direct audio (Estudio 320k / saavncdn first, then others) excluding failed URLs
   const directAudioCandidates = pool.filter(
     (c) =>
       c.isFullTrack &&
       c.audioStreamUrl &&
       !isPreviewUrl(c.audioStreamUrl) &&
+      !isExcluded(c.audioStreamUrl) &&
       countWordMatches(c, title, artist) >= 2
   );
   if (directAudioCandidates.length > 0) {
-    const best = directAudioCandidates[0];
+    // Prefer saavncdn.com over slower/non-CORS third-party hosts when scores are comparable
+    const preferred =
+      directAudioCandidates.find((c) => /saavncdn\.com/i.test(c.audioStreamUrl || '')) ||
+      directAudioCandidates[0];
     return {
-      url: best.audioStreamUrl!,
+      url: preferred.audioStreamUrl!,
       isFullTrack: true,
-      resolvedSource: best.sourceApp,
-      duration: best.duration,
+      resolvedSource: preferred.sourceApp,
+      duration: preferred.duration,
       alternatives: pool.slice(0, 10),
     };
   }
@@ -892,7 +984,7 @@ export async function resolveFullMediaForTrack(opts: {
   for (const ytCand of pool.filter((c) => c.youtubeId && countWordMatches(c, title, artist) > 0).slice(0, 4)) {
     const res = await nativeResolveYoutube(ytCand.youtubeId!);
     const picked = mode === 'video' ? res?.videoUrl || res?.audioUrl : res?.audioUrl || res?.videoUrl;
-    if (picked) {
+    if (picked && !isExcluded(picked)) {
       return {
         url: picked,
         userAgent: res?.userAgent,
@@ -905,7 +997,24 @@ export async function resolveFullMediaForTrack(opts: {
   }
 
   // If no exact word match existed on direct audio, fall back to any full track match before giving up
-  const anyFull = pool.find((c) => c.isFullTrack && c.audioStreamUrl && !isPreviewUrl(c.audioStreamUrl) && countWordMatches(c, title, artist) > 0);
+  const anyFull =
+    pool.find(
+      (c) =>
+        c.isFullTrack &&
+        c.audioStreamUrl &&
+        !isPreviewUrl(c.audioStreamUrl) &&
+        !isExcluded(c.audioStreamUrl) &&
+        /saavncdn\.com/i.test(c.audioStreamUrl || '') &&
+        countWordMatches(c, title, artist) > 0
+    ) ||
+    pool.find(
+      (c) =>
+        c.isFullTrack &&
+        c.audioStreamUrl &&
+        !isPreviewUrl(c.audioStreamUrl) &&
+        !isExcluded(c.audioStreamUrl) &&
+        countWordMatches(c, title, artist) > 0
+    );
   if (anyFull?.audioStreamUrl) {
     return {
       url: anyFull.audioStreamUrl,
@@ -916,9 +1025,9 @@ export async function resolveFullMediaForTrack(opts: {
     };
   }
 
-  // Strictly never return a 30-second preview URL as fallback!
+  // Strictly never return a 30-second preview URL or a previously failing URL!
   const safeOriginal =
-    sourceUrl && !isPreviewUrl(sourceUrl) && (!expectedDuration || expectedDuration > 35)
+    sourceUrl && !isPreviewUrl(sourceUrl) && !isExcluded(sourceUrl) && (!expectedDuration || expectedDuration > 35)
       ? sourceUrl
       : '';
   return {

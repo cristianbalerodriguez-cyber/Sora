@@ -82,10 +82,17 @@ function pickBestImg(imgs?: Array<{ url?: string; link?: string }>): string {
   return last?.link || last?.url || '';
 }
 
-function pickBestAudio(dls?: Array<{ url?: string; link?: string }>): string {
+function pickBestAudio(dls?: Array<{ url?: string; link?: string; quality?: string }>): string {
   if (!Array.isArray(dls) || dls.length === 0) return '';
-  const last = dls[dls.length - 1];
-  return last?.link || last?.url || '';
+  const candidates = dls
+    .map((d) => ({
+      url: (d?.link || d?.url || '').trim().replace(/^http:\/\/([^\s/]*saavncdn\.com)/i, 'https://$1'),
+      kbps: parseInt(String(d?.quality || '').replace(/\D+/g, ''), 10) || 0,
+    }))
+    .filter((c) => /^https?:\/\//i.test(c.url));
+  if (candidates.length === 0) return '';
+  candidates.sort((a, b) => b.kbps - a.kbps);
+  return candidates[0].url;
 }
 
 /**

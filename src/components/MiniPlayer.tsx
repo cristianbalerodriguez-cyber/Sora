@@ -26,6 +26,7 @@ interface MiniPlayerProps {
   onOpenFull: () => void;
   onOpenLyrics: () => void;
   onOpenEq: () => void;
+  overlayOpen?: boolean;
 }
 
 export function formatTime(sec: number): string {
@@ -48,6 +49,7 @@ export const MiniPlayer: React.FC<MiniPlayerProps> = ({
   onOpenFull,
   onOpenLyrics,
   onOpenEq,
+  overlayOpen = false,
 }) => {
   if (!track) return null;
 
@@ -56,8 +58,12 @@ export const MiniPlayer: React.FC<MiniPlayerProps> = ({
 
   return (
     <>
-      {/* Mobile Floating Mini-Player matching reference screenshots */}
-      <div className="lg:hidden fixed bottom-[64px] left-2 right-2 z-30">
+      {/* Mobile Floating Mini-Player matching reference screenshots (stays above Search & Album screens) */}
+      <div
+        className={`lg:hidden fixed left-2 right-2 z-[48] transition-[bottom] duration-200 ${
+          overlayOpen ? 'bottom-3 pb-safe' : 'bottom-[64px]'
+        }`}
+      >
         <div
           onClick={onOpenFull}
           role="button"
@@ -127,8 +133,8 @@ export const MiniPlayer: React.FC<MiniPlayerProps> = ({
         </div>
       </div>
 
-      {/* Desktop Persistent Bottom Player Bar */}
-      <div className="hidden lg:flex fixed bottom-0 left-0 right-0 z-30 h-[84px] px-5 bg-[#121212]/95 backdrop-blur-lg border-t border-white/10 items-center justify-between gap-6">
+      {/* Desktop Persistent Bottom Player Bar (stays above Search & Album screens) */}
+      <div className="hidden lg:flex fixed bottom-0 left-0 right-0 z-[48] h-[84px] px-5 bg-[#121212]/95 backdrop-blur-lg border-t border-white/10 items-center justify-between gap-6">
         {/* Left: Track info */}
         <div
           onClick={onOpenFull}

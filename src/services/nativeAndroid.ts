@@ -20,11 +20,45 @@ export interface NativeMediaNotificationState {
   durationMs: number;
 }
 
+export interface NativeQueueTrack {
+  id: string;
+  url: string;
+  title: string;
+  artist: string;
+  album?: string;
+  coverUrl?: string;
+  isFavorite?: boolean;
+  durationMs?: number;
+}
+
+export interface NativePlaybackTickEvent {
+  trackId?: string;
+  positionMs: number;
+  durationMs: number;
+  isPlaying: boolean;
+  isFavorite?: boolean;
+  ended?: boolean;
+  error?: string;
+}
+
+export interface NativeDownloadProgressEvent {
+  taskId: string;
+  status: 'downloading' | 'completed' | 'error' | 'canceled';
+  downloadedBytes: number;
+  totalBytes: number;
+  progress: number;
+  speedBytesPerSec: number;
+  localUri?: string;
+  displayPath?: string;
+  error?: string;
+}
+
 export type NativeMediaActionType = 'play' | 'pause' | 'next' | 'prev' | 'seek' | 'favorite' | 'close';
 
 export interface NativeMediaActionEvent {
   action: NativeMediaActionType;
   positionMs?: number;
+  trackId?: string;
 }
 
 interface CapacitorPluginHandle {
@@ -34,19 +68,37 @@ interface CapacitorPluginHandle {
 interface SonoraNativePlugin {
   resolveYoutube?: (opts: { videoId: string }) => Promise<NativeYoutubeResolution>;
   downloadFile?: (opts: {
+    taskId: string;
     url: string;
     filename: string;
     title: string;
     artist?: string;
     mode: 'audio' | 'video';
     mimeType?: string;
-  }) => Promise<{ started?: boolean; downloadId?: number; path?: string; error?: string }>;
+  }) => Promise<{ started?: boolean; localUri?: string; path?: string; error?: string }>;
+  cancelDownload?: (opts: { taskId: string }) => Promise<void>;
+  playNativeAudio?: (opts: {
+    trackId: string;
+    url: string;
+    title: string;
+    artist: string;
+    album?: string;
+    coverUrl?: string;
+    isFavorite?: boolean;
+    startMs?: number;
+    durationMs?: number;
+  }) => Promise<{ ok?: boolean }>;
+  pauseNativeAudio?: () => Promise<void>;
+  resumeNativeAudio?: () => Promise<void>;
+  seekNativeAudio?: (opts: { positionMs: number }) => Promise<void>;
+  stopNativeAudio?: () => Promise<void>;
+  setNativeQueue?: (opts: { tracks: NativeQueueTrack[]; currentIndex: number }) => Promise<void>;
   updateMediaNotification?: (opts: NativeMediaNotificationState) => Promise<void>;
   hideMediaNotification?: () => Promise<void>;
   requestBatteryExemption?: () => Promise<void>;
   addListener?: (
-    eventName: 'mediaAction',
-    callback: (event: NativeMediaActionEvent) => void
+    eventName: 'mediaAction' | 'playbackTick' | 'downloadProgress',
+    callback: (event: unknown) => void
   ) => Promise<CapacitorPluginHandle> | CapacitorPluginHandle;
 }
 
@@ -86,6 +138,14 @@ export function isNativeAndroid(): boolean {
   return false;
 }
 
+export function hasNativeMediaEngine(): boolean {
+  return isNativeAndroid() && typeof getSonoraNative()?.playNativeAudio === 'function';
+}
+
+export function hasNativeDownloader(): boolean {
+  return isNativeAndroid() && typeof getSonoraNative()?.downloadFile === 'function';
+}
+
 export function isLocalWebviewWithoutBackend(): boolean {
   if (isNativeAndroid()) return true;
   if (typeof window === 'undefined') return false;
@@ -98,8 +158,7 @@ export function isLocalWebviewWithoutBackend(): boolean {
 }
 
 /**
- * Safe timeout wrapper compatible with older Android System WebView (Android 6–11 / Chrome < 103)
- * where AbortSignal.timeout() does not exist.
+ * Safe timeout wrapper compatible with older Android System WebView (Android 6–11 / Chrome < 103).
  */
 export async function fetchWithTimeout(
   url: string,
@@ -157,22 +216,19 @@ export async function checkMediaDownloadPermissions(): Promise<PermissionState> 
       if (state === 'denied') return 'denied';
       if (state === 'prompt' || state === 'prompt-with-rationale') return 'prompt';
     } catch {
-      // Fall through to storage check
+      // Fall through
     }
   }
 
   try {
-    if (localStorage.getItem(LS_PERM_ACK_KEY) === 'granted') {
-      return 'granted';
-    }
+    if (localStorage.getItem(LS_PERM_ACK_KEY) === 'granted') return 'granted';
   } catch {
     // ignore
   }
 
   if (typeof navigator !== 'undefined' && navigator.storage?.persisted) {
     try {
-      const persisted = await navigator.storage.persisted();
-      if (persisted) return 'granted';
+      if (await navigator.storage.persisted()) return 'granted';
     } catch {
       // ignore
     }
@@ -184,23 +240,18 @@ export async function checkMediaDownloadPermissions(): Promise<PermissionState> 
 export async function requestMediaDownloadPermissions(): Promise<PermissionState> {
   let finalState: PermissionState = 'granted';
 
-  // 1. Native Android Capacitor Filesystem runtime permission popup
   const cap = getCapacitor();
   if (cap?.Plugins?.Filesystem?.requestPermissions) {
     try {
       const res = await cap.Plugins.Filesystem.requestPermissions();
       const state = res?.publicStorage;
-      if (state === 'denied') {
-        finalState = 'denied';
-      } else if (state === 'granted') {
-        finalState = 'granted';
-      }
+      if (state === 'denied') finalState = 'denied';
+      else if (state === 'granted') finalState = 'granted';
     } catch {
-      // Continue with persistent storage request
+      // continue
     }
   }
 
-  // 2. Request persistent offline storage quota so Android never evicts downloaded MP3/MP4 files
   if (typeof navigator !== 'undefined' && navigator.storage?.persist) {
     try {
       await navigator.storage.persist();
@@ -209,7 +260,6 @@ export async function requestMediaDownloadPermissions(): Promise<PermissionState
     }
   }
 
-  // 3. Request notification permission (Android 13+ background controls & download alerts)
   if (typeof Notification !== 'undefined' && Notification.permission === 'default') {
     try {
       await Notification.requestPermission();
@@ -227,10 +277,6 @@ export async function requestMediaDownloadPermissions(): Promise<PermissionState
   return finalState;
 }
 
-/**
- * Resolves full-length direct YouTube video (MP4) and audio (M4A) URLs natively inside the Android APK
- * from the user's phone IP (bypassing datacenter LOGIN_REQUIRED blocks and WebView CORS limits).
- */
 export async function nativeResolveYoutube(videoId: string): Promise<NativeYoutubeResolution | null> {
   const native = getSonoraNative();
   if (!isNativeAndroid() || !native?.resolveYoutube || !videoId) return null;
@@ -251,18 +297,15 @@ export async function nativeResolveYoutube(videoId: string): Promise<NativeYoutu
   }
 }
 
-/**
- * Downloads full songs or full HD videos of ANY size directly through Android's native DownloadManager.
- * Avoids WebView memory limits / Base64 crashes and shows a real system download progress notification.
- */
 export async function nativeDownloadFile(opts: {
+  taskId: string;
   url: string;
   filename: string;
   title: string;
   artist?: string;
   mode: 'audio' | 'video';
   mimeType?: string;
-}): Promise<string | null> {
+}): Promise<{ started: boolean; path?: string; error?: string } | null> {
   const native = getSonoraNative();
   if (!isNativeAndroid() || !native?.downloadFile || !opts.url) return null;
   try {
@@ -271,18 +314,97 @@ export async function nativeDownloadFile(opts: {
       ...opts,
       filename: safeName,
     });
-    if (res?.started) {
-      return res.path || (opts.mode === 'video' ? `Movies/Sonora/${safeName}` : `Music/Sonora/${safeName}`);
-    }
-    return null;
-  } catch {
-    return null;
+    return {
+      started: Boolean(res?.started),
+      path: res?.path,
+      error: res?.error,
+    };
+  } catch (err) {
+    return { started: false, error: err instanceof Error ? err.message : 'Error nativo' };
   }
 }
 
-/**
- * Updates the real Android lockscreen & notification shade media control card (MediaStyle).
- */
+export function nativeCancelDownload(taskId: string): void {
+  const native = getSonoraNative();
+  if (!isNativeAndroid() || !native?.cancelDownload) return;
+  try {
+    native.cancelDownload({ taskId }).catch(() => {});
+  } catch {
+    // ignore
+  }
+}
+
+export async function nativePlayAudio(opts: {
+  trackId: string;
+  url: string;
+  title: string;
+  artist: string;
+  album?: string;
+  coverUrl?: string;
+  isFavorite?: boolean;
+  startMs?: number;
+  durationMs?: number;
+}): Promise<boolean> {
+  const native = getSonoraNative();
+  if (!hasNativeMediaEngine() || !native?.playNativeAudio) return false;
+  try {
+    const res = await native.playNativeAudio(opts);
+    return Boolean(res?.ok !== false);
+  } catch {
+    return false;
+  }
+}
+
+export function nativePauseAudio(): void {
+  const native = getSonoraNative();
+  if (!hasNativeMediaEngine() || !native?.pauseNativeAudio) return;
+  try {
+    native.pauseNativeAudio().catch(() => {});
+  } catch {
+    // ignore
+  }
+}
+
+export function nativeResumeAudio(): void {
+  const native = getSonoraNative();
+  if (!hasNativeMediaEngine() || !native?.resumeNativeAudio) return;
+  try {
+    native.resumeNativeAudio().catch(() => {});
+  } catch {
+    // ignore
+  }
+}
+
+export function nativeSeekAudio(positionMs: number): void {
+  const native = getSonoraNative();
+  if (!hasNativeMediaEngine() || !native?.seekNativeAudio) return;
+  try {
+    native.seekNativeAudio({ positionMs: Math.max(0, Math.round(positionMs)) }).catch(() => {});
+  } catch {
+    // ignore
+  }
+}
+
+export function nativeStopAudio(): void {
+  const native = getSonoraNative();
+  if (!hasNativeMediaEngine() || !native?.stopNativeAudio) return;
+  try {
+    native.stopNativeAudio().catch(() => {});
+  } catch {
+    // ignore
+  }
+}
+
+export function nativeSetQueue(tracks: NativeQueueTrack[], currentIndex: number): void {
+  const native = getSonoraNative();
+  if (!hasNativeMediaEngine() || !native?.setNativeQueue) return;
+  try {
+    native.setNativeQueue({ tracks, currentIndex }).catch(() => {});
+  } catch {
+    // ignore
+  }
+}
+
 export function nativeUpdateMediaNotification(state: NativeMediaNotificationState): void {
   const native = getSonoraNative();
   if (!isNativeAndroid() || !native?.updateMediaNotification) return;
@@ -303,21 +425,21 @@ export function nativeHideMediaNotification(): void {
   }
 }
 
-export function onNativeMediaAction(callback: (event: NativeMediaActionEvent) => void): () => void {
+function addNativeListener<T>(
+  eventName: 'mediaAction' | 'playbackTick' | 'downloadProgress',
+  callback: (event: T) => void
+): () => void {
   const native = getSonoraNative();
   if (!isNativeAndroid() || !native?.addListener) return () => {};
   let handle: CapacitorPluginHandle | null = null;
   let disposed = false;
   try {
-    const maybePromise = native.addListener('mediaAction', callback);
+    const maybePromise = native.addListener(eventName, (ev) => callback(ev as T));
     if (maybePromise && typeof (maybePromise as Promise<CapacitorPluginHandle>).then === 'function') {
       (maybePromise as Promise<CapacitorPluginHandle>)
         .then((h) => {
-          if (disposed) {
-            h?.remove?.();
-          } else {
-            handle = h;
-          }
+          if (disposed) h?.remove?.();
+          else handle = h;
         })
         .catch(() => {});
     } else {
@@ -334,6 +456,18 @@ export function onNativeMediaAction(callback: (event: NativeMediaActionEvent) =>
       // ignore
     }
   };
+}
+
+export function onNativeMediaAction(callback: (event: NativeMediaActionEvent) => void): () => void {
+  return addNativeListener<NativeMediaActionEvent>('mediaAction', callback);
+}
+
+export function onNativePlaybackTick(callback: (event: NativePlaybackTickEvent) => void): () => void {
+  return addNativeListener<NativePlaybackTickEvent>('playbackTick', callback);
+}
+
+export function onNativeDownloadProgress(callback: (event: NativeDownloadProgressEvent) => void): () => void {
+  return addNativeListener<NativeDownloadProgressEvent>('downloadProgress', callback);
 }
 
 export function requestBatteryOptimizationExemption(): void {
@@ -359,10 +493,6 @@ function blobToBase64(blob: Blob): Promise<string> {
   });
 }
 
-/**
- * Fallback base64 writer for small blobs (< 20 MB) when DownloadManager isn't applicable (e.g. local Blob).
- * Larger files MUST use nativeDownloadFile() so older/low-RAM Androids never run out of memory.
- */
 export async function saveBlobToDeviceStorage(
   blob: Blob,
   filename: string,
@@ -370,13 +500,8 @@ export async function saveBlobToDeviceStorage(
 ): Promise<string | null> {
   const cap = getCapacitor();
   const fsPlugin = cap?.Plugins?.Filesystem;
-  if (!isNativeAndroid() || !fsPlugin?.writeFile) {
-    return null;
-  }
-  // Protect low-RAM Android WebViews from OOM crash on giant Base64 bridge payloads
-  if (blob.size > 20 * 1024 * 1024) {
-    return null;
-  }
+  if (!isNativeAndroid() || !fsPlugin?.writeFile) return null;
+  if (blob.size > 20 * 1024 * 1024) return null;
 
   const safeName = filename.replace(/[^a-zA-Z0-9._-]/g, '_');
   const folder = mode === 'video' ? 'Sonora/Videos' : 'Sonora/Musica';
@@ -402,13 +527,5 @@ export async function saveBlobToDeviceStorage(
     } catch {
       return null;
     }
-  }
-}
-
-export function getSavedPermissionLabel(): boolean {
-  try {
-    return localStorage.getItem(LS_PERM_ACK_KEY) === 'granted';
-  } catch {
-    return false;
   }
 }

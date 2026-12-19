@@ -39,7 +39,7 @@ jobs:
           npx cap add android
           npx cap sync android
 
-      - name: Configure universal Android support, native MediaStyle player & DownloadManager
+      - name: Configure native MediaPlayer foreground service & universal MediaStore downloader
         run: |
           python3 - <<'PYEOF'
           import os, re, textwrap
@@ -49,7 +49,7 @@ jobs:
           res_xml_dir = "android/app/src/main/res/xml"
           os.makedirs(res_xml_dir, exist_ok=True)
 
-          # 1. Network Security Config (supports Android 7 - 15 media CDNs reliably)
+          # 1. Network Security Config (Android 7 - 15)
           net_sec = '''
           <?xml version="1.0" encoding="utf-8"?>
           <network-security-config>
@@ -63,7 +63,7 @@ jobs:
           with open(os.path.join(res_xml_dir, "network_security_config.xml"), "w", encoding="utf-8") as f:
               f.write(textwrap.dedent(net_sec).lstrip())
 
-          # 2. AndroidManifest.xml (Universal Android 6 - 15 + MediaPlayback ForegroundService)
+          # 2. AndroidManifest.xml
           manifest_path = "android/app/src/main/AndroidManifest.xml"
           with open(manifest_path, "r", encoding="utf-8") as f:
               xml = f.read()
@@ -71,6 +71,7 @@ jobs:
           perms = [
               '<uses-permission android:name="android.permission.INTERNET" />',
               '<uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />',
+              '<uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />',
               '<uses-permission android:name="android.permission.WAKE_LOCK" />',
               '<uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />',
               '<uses-permission android:name="android.permission.FOREGROUND_SERVICE" />',
@@ -87,7 +88,6 @@ jobs:
               block = "\n    ".join(missing) + "\n    "
               xml = xml.replace("<application", block + "<application", 1)
 
-          # Add Android 11+ package visibility queries if missing
           if "<queries>" not in xml:
               queries_block = (
                   "<queries>\n"
@@ -103,19 +103,29 @@ jobs:
               )
               xml = xml.replace("<application", queries_block + "<application", 1)
 
-          # Safe application attributes for low-RAM & older Android compatibility
+          features = [
+              '<uses-feature android:name="android.hardware.touchscreen" android:required="false" />',
+              '<uses-feature android:name="android.hardware.wifi" android:required="false" />',
+              '<uses-feature android:name="android.hardware.screen.portrait" android:required="false" />',
+          ]
+          missing_feat = [ft for ft in features if ft.split('"')[1] not in xml]
+          if missing_feat:
+              xml = xml.replace("<application", "\n    ".join(missing_feat) + "\n    <application", 1)
+
           app_attrs = [
               ('usesCleartextTraffic', 'android:usesCleartextTraffic="true"'),
               ('requestLegacyExternalStorage', 'android:requestLegacyExternalStorage="true"'),
               ('networkSecurityConfig', 'android:networkSecurityConfig="@xml/network_security_config"'),
               ('hardwareAccelerated', 'android:hardwareAccelerated="true"'),
               ('largeHeap', 'android:largeHeap="true"'),
+              ('resizeableActivity', 'android:resizeableActivity="true"'),
+              ('supportsRtl', 'android:supportsRtl="true"'),
+              ('allowBackup', 'android:allowBackup="true"'),
           ]
           for key, attr in app_attrs:
               if key not in xml:
                   xml = xml.replace("<application", f"<application {attr}", 1)
 
-          # Register SonoraMediaService (ForegroundService with mediaPlayback type for Android 14/15)
           if "SonoraMediaService" not in xml:
               svc_xml = (
                   '\n        <service\n'
@@ -133,7 +143,7 @@ jobs:
           with open(manifest_path, "w", encoding="utf-8") as f:
               f.write(xml)
 
-          # 3. SonoraMediaService.java (Real Android Notification / Lockscreen MediaStyle Card)
+          # 3. SonoraMediaService.java (REAL Native Android MediaPlayer + 500ms live timer + Queue + AudioFocus + WakeLock/WifiLock)
           service_code = '''
           package app.sonora.multimedia;
 
@@ -142,12 +152,21 @@ jobs:
           import android.app.NotificationManager;
           import android.app.PendingIntent;
           import android.app.Service;
+          import android.content.Context;
           import android.content.Intent;
           import android.content.pm.ServiceInfo;
           import android.graphics.Bitmap;
           import android.graphics.BitmapFactory;
+          import android.media.AudioAttributes;
+          import android.media.AudioFocusRequest;
+          import android.media.AudioManager;
+          import android.media.MediaPlayer;
+          import android.net.Uri;
+          import android.net.wifi.WifiManager;
           import android.os.Build;
+          import android.os.Handler;
           import android.os.IBinder;
+          import android.os.Looper;
           import android.os.PowerManager;
           import android.support.v4.media.MediaMetadataCompat;
           import android.support.v4.media.session.MediaSessionCompat;
@@ -158,6 +177,10 @@ jobs:
           import java.io.InputStream;
           import java.net.HttpURLConnection;
           import java.net.URL;
+          import java.util.ArrayList;
+          import java.util.HashMap;
+          import java.util.List;
+          import java.util.Map;
           import java.util.concurrent.ExecutorService;
           import java.util.concurrent.Executors;
 
@@ -165,6 +188,11 @@ jobs:
               public static final String CHANNEL_ID = "sonora_playback_channel";
               public static final int NOTIF_ID = 7742;
 
+              public static final String ACTION_PLAY_URL = "app.sonora.ACTION_PLAY_URL";
+              public static final String ACTION_PAUSE = "app.sonora.ACTION_PAUSE";
+              public static final String ACTION_RESUME = "app.sonora.ACTION_RESUME";
+              public static final String ACTION_SEEK = "app.sonora.ACTION_SEEK";
+              public static final String ACTION_STOP = "app.sonora.ACTION_STOP";
               public static final String ACTION_UPDATE = "app.sonora.ACTION_UPDATE";
               public static final String ACTION_PLAY_PAUSE = "app.sonora.ACTION_PLAY_PAUSE";
               public static final String ACTION_NEXT = "app.sonora.ACTION_NEXT";
@@ -172,10 +200,35 @@ jobs:
               public static final String ACTION_FAVORITE = "app.sonora.ACTION_FAVORITE";
               public static final String ACTION_CLOSE = "app.sonora.ACTION_CLOSE";
 
+              public static class QueueItem {
+                  public String id;
+                  public String url;
+                  public String title;
+                  public String artist;
+                  public String album;
+                  public String coverUrl;
+                  public boolean isFavorite;
+                  public long durationMs;
+              }
+
+              public static final List<QueueItem> queue = new ArrayList<>();
+              public static int queueIndex = -1;
+
+              private MediaPlayer mediaPlayer;
+              private boolean playerPrepared = false;
+              private boolean nativeAudioActive = false;
+              private long pendingSeekMs = 0L;
+
+              private AudioManager audioManager;
+              private AudioFocusRequest focusRequest;
               private MediaSessionCompat mediaSession;
               private PowerManager.WakeLock wakeLock;
+              private WifiManager.WifiLock wifiLock;
               private final ExecutorService artExecutor = Executors.newSingleThreadExecutor();
+              private final Handler tickHandler = new Handler(Looper.getMainLooper());
 
+              private String curTrackId = "";
+              private String curUrl = "";
               private String curTitle = "Sonora";
               private String curArtist = "Listo para reproducir";
               private String curAlbum = "Sonora";
@@ -186,42 +239,63 @@ jobs:
               private long curPositionMs = 0L;
               private long curDurationMs = 0L;
 
+              private final Runnable tickRunnable = new Runnable() {
+                  @Override
+                  public void run() {
+                      if (nativeAudioActive && mediaPlayer != null && playerPrepared) {
+                          try {
+                              int pos = mediaPlayer.getCurrentPosition();
+                              int dur = mediaPlayer.getDuration();
+                              curPositionMs = Math.max(0L, pos);
+                              if (dur > 0) curDurationMs = dur;
+                              curPlaying = mediaPlayer.isPlaying();
+                              updatePlaybackState();
+                              SonoraNativePlugin.emitPlaybackTick(curTrackId, curPositionMs, curDurationMs, curPlaying, curFavorite, false, null);
+                          } catch (Exception ignored) {
+                          }
+                      }
+                      if (curPlaying) {
+                          tickHandler.postDelayed(this, 500L);
+                      }
+                  }
+              };
+
               @Override
               public void onCreate() {
                   super.onCreate();
                   createNotificationChannel();
+                  audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+
                   mediaSession = new MediaSessionCompat(this, "SonoraMediaSession");
                   mediaSession.setCallback(new MediaSessionCompat.Callback() {
                       @Override
                       public void onPlay() {
-                          SonoraNativePlugin.emitMediaAction("play", -1L);
+                          handleResume();
                       }
 
                       @Override
                       public void onPause() {
-                          SonoraNativePlugin.emitMediaAction("pause", -1L);
+                          handlePause();
                       }
 
                       @Override
                       public void onSkipToNext() {
-                          SonoraNativePlugin.emitMediaAction("next", -1L);
+                          handleNext();
                       }
 
                       @Override
                       public void onSkipToPrevious() {
-                          SonoraNativePlugin.emitMediaAction("prev", -1L);
+                          handlePrev();
                       }
 
                       @Override
                       public void onSeekTo(long pos) {
-                          curPositionMs = Math.max(0L, pos);
-                          SonoraNativePlugin.emitMediaAction("seek", curPositionMs);
-                          updatePlaybackState();
+                          handleSeek(pos);
                       }
 
                       @Override
                       public void onStop() {
-                          SonoraNativePlugin.emitMediaAction("close", -1L);
+                          SonoraNativePlugin.emitMediaAction("close", -1L, curTrackId);
                           stopPlaybackService();
                       }
                   });
@@ -233,84 +307,364 @@ jobs:
                           wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Sonora::PlaybackWakeLock");
                           wakeLock.setReferenceCounted(false);
                       }
+                      WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+                      if (wm != null) {
+                          int mode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                              ? WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                              : WifiManager.WIFI_MODE_FULL_HIGH_PERF;
+                          wifiLock = wm.createWifiLock(mode, "Sonora::WifiLock");
+                          wifiLock.setReferenceCounted(false);
+                      }
                   } catch (Exception ignored) {
                   }
               }
 
               @Override
               public int onStartCommand(Intent intent, int flags, int startId) {
-                  if (intent == null || intent.getAction() == null) {
-                      return START_NOT_STICKY;
-                  }
+                  if (intent == null || intent.getAction() == null) return START_NOT_STICKY;
                   String action = intent.getAction();
-                  if (ACTION_UPDATE.equals(action)) {
+
+                  if (ACTION_PLAY_URL.equals(action)) {
+                      curTrackId = safeStr(intent.getStringExtra("trackId"), curTrackId);
+                      curUrl = safeStr(intent.getStringExtra("url"), "");
+                      curTitle = safeStr(intent.getStringExtra("title"), "Sonora");
+                      curArtist = safeStr(intent.getStringExtra("artist"), "");
+                      curAlbum = safeStr(intent.getStringExtra("album"), "Sonora");
+                      curFavorite = intent.getBooleanExtra("isFavorite", false);
+                      pendingSeekMs = intent.getLongExtra("startMs", 0L);
+                      curPositionMs = pendingSeekMs;
+                      long passedDur = intent.getLongExtra("durationMs", 0L);
+                      if (passedDur > 0) curDurationMs = passedDur;
+                      String nextCover = safeStr(intent.getStringExtra("coverUrl"), "");
+                      if (!nextCover.isEmpty() && !nextCover.equals(curCoverUrl)) {
+                          curCoverUrl = nextCover;
+                          curArtwork = null;
+                          loadArtworkAsync(nextCover);
+                      }
+                      startNativeAudio(curUrl);
+                  } else if (ACTION_PAUSE.equals(action)) {
+                      handlePause();
+                  } else if (ACTION_RESUME.equals(action)) {
+                      handleResume();
+                  } else if (ACTION_SEEK.equals(action)) {
+                      handleSeek(intent.getLongExtra("positionMs", 0L));
+                  } else if (ACTION_STOP.equals(action)) {
+                      stopPlaybackService();
+                  } else if (ACTION_UPDATE.equals(action)) {
+                      // Metadata-only sync (used when YouTube IFrame / HTML5 Video is playing in foreground)
                       curTitle = safeStr(intent.getStringExtra("title"), curTitle);
                       curArtist = safeStr(intent.getStringExtra("artist"), curArtist);
                       curAlbum = safeStr(intent.getStringExtra("album"), curAlbum);
-                      curPlaying = intent.getBooleanExtra("isPlaying", curPlaying);
                       curFavorite = intent.getBooleanExtra("isFavorite", curFavorite);
-                      curPositionMs = intent.getLongExtra("positionMs", curPositionMs);
-                      curDurationMs = intent.getLongExtra("durationMs", curDurationMs);
-
+                      if (!nativeAudioActive) {
+                          curPlaying = intent.getBooleanExtra("isPlaying", curPlaying);
+                          curPositionMs = intent.getLongExtra("positionMs", curPositionMs);
+                          curDurationMs = intent.getLongExtra("durationMs", curDurationMs);
+                      }
                       String nextCover = safeStr(intent.getStringExtra("coverUrl"), "");
                       if (!nextCover.isEmpty() && !nextCover.equals(curCoverUrl)) {
                           curCoverUrl = nextCover;
                           loadArtworkAsync(nextCover);
                       }
-
-                      manageWakeLock(curPlaying);
                       updateMetadata();
                       updatePlaybackState();
                       showOrUpdateNotification();
                   } else if (ACTION_PLAY_PAUSE.equals(action)) {
-                      SonoraNativePlugin.emitMediaAction(curPlaying ? "pause" : "play", -1L);
+                      if (curPlaying) handlePause();
+                      else handleResume();
                   } else if (ACTION_NEXT.equals(action)) {
-                      SonoraNativePlugin.emitMediaAction("next", -1L);
+                      handleNext();
                   } else if (ACTION_PREV.equals(action)) {
-                      SonoraNativePlugin.emitMediaAction("prev", -1L);
+                      handlePrev();
                   } else if (ACTION_FAVORITE.equals(action)) {
                       curFavorite = !curFavorite;
-                      SonoraNativePlugin.emitMediaAction("favorite", -1L);
+                      SonoraNativePlugin.emitMediaAction("favorite", -1L, curTrackId);
                       showOrUpdateNotification();
                   } else if (ACTION_CLOSE.equals(action)) {
-                      SonoraNativePlugin.emitMediaAction("close", -1L);
+                      SonoraNativePlugin.emitMediaAction("close", -1L, curTrackId);
                       stopPlaybackService();
                   }
                   return START_NOT_STICKY;
               }
 
-              private void manageWakeLock(boolean playing) {
+              private void startNativeAudio(final String urlStr) {
+                  if (urlStr == null || urlStr.isEmpty()) return;
+                  releaseMediaPlayer();
+                  nativeAudioActive = true;
+                  playerPrepared = false;
+                  curPlaying = true;
+                  manageLocks(true);
+                  requestAudioFocus();
+                  updateMetadata();
+                  updatePlaybackState();
+                  showOrUpdateNotification();
+
                   try {
-                      if (wakeLock == null) return;
-                      if (playing && !wakeLock.isHeld()) {
-                          wakeLock.acquire(60 * 60 * 1000L);
-                      } else if (!playing && wakeLock.isHeld()) {
-                          wakeLock.release();
+                      mediaPlayer = new MediaPlayer();
+                      mediaPlayer.setWakeMode(getApplicationContext(), PowerManager.PARTIAL_WAKE_LOCK);
+                      mediaPlayer.setAudioAttributes(
+                          new AudioAttributes.Builder()
+                              .setUsage(AudioAttributes.USAGE_MEDIA)
+                              .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                              .build()
+                      );
+
+                      if (urlStr.startsWith("content://") || urlStr.startsWith("file://")) {
+                          mediaPlayer.setDataSource(getApplicationContext(), Uri.parse(urlStr));
+                      } else {
+                          Map<String, String> headers = new HashMap<>();
+                          if (urlStr.contains("googlevideo.com")) {
+                              headers.put("User-Agent", "com.google.android.youtube/19.45.4 (Linux; U; Android 14)");
+                          } else {
+                              headers.put("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/124.0.0.0 Mobile Safari/537.36");
+                          }
+                          mediaPlayer.setDataSource(getApplicationContext(), Uri.parse(urlStr), headers);
                       }
-                  } catch (Exception ignored) {
+
+                      mediaPlayer.setOnPreparedListener(mp -> {
+                          playerPrepared = true;
+                          int dur = mp.getDuration();
+                          if (dur > 0) curDurationMs = dur;
+                          if (pendingSeekMs > 0 && pendingSeekMs < dur) {
+                              try { mp.seekTo((int) pendingSeekMs); } catch (Exception ignored) {}
+                              pendingSeekMs = 0L;
+                          }
+                          mp.start();
+                          curPlaying = true;
+                          updateMetadata();
+                          updatePlaybackState();
+                          showOrUpdateNotification();
+                          startTicker();
+                          SonoraNativePlugin.emitPlaybackTick(curTrackId, curPositionMs, curDurationMs, true, curFavorite, false, null);
+                      });
+
+                      mediaPlayer.setOnCompletionListener(mp -> {
+                          curPlaying = false;
+                          stopTicker();
+                          SonoraNativePlugin.emitPlaybackTick(curTrackId, curDurationMs, curDurationMs, false, curFavorite, true, null);
+                          // Auto-advance directly inside the native service even if screen is off!
+                          if (!queue.isEmpty() && queueIndex >= 0 && queueIndex + 1 < queue.size()) {
+                              handleNext();
+                          } else {
+                              updatePlaybackState();
+                              showOrUpdateNotification();
+                          }
+                      });
+
+                      mediaPlayer.setOnErrorListener((mp, what, extra) -> {
+                          curPlaying = false;
+                          stopTicker();
+                          SonoraNativePlugin.emitPlaybackTick(curTrackId, curPositionMs, curDurationMs, false, curFavorite, false, "Error audio " + what);
+                          updatePlaybackState();
+                          showOrUpdateNotification();
+                          return true;
+                      });
+
+                      mediaPlayer.prepareAsync();
+                  } catch (Exception e) {
+                      nativeAudioActive = false;
+                      curPlaying = false;
+                      SonoraNativePlugin.emitPlaybackTick(curTrackId, 0L, curDurationMs, false, curFavorite, false, e.getMessage());
                   }
               }
 
-              private void loadArtworkAsync(final String urlStr) {
-                  if (urlStr == null || (!urlStr.startsWith("http://") && !urlStr.startsWith("https://"))) {
+              private void handlePause() {
+                  curPlaying = false;
+                  stopTicker();
+                  if (nativeAudioActive && mediaPlayer != null && playerPrepared) {
+                      try {
+                          if (mediaPlayer.isPlaying()) mediaPlayer.pause();
+                          curPositionMs = mediaPlayer.getCurrentPosition();
+                      } catch (Exception ignored) {}
+                  }
+                  manageLocks(false);
+                  updatePlaybackState();
+                  showOrUpdateNotification();
+                  SonoraNativePlugin.emitMediaAction("pause", curPositionMs, curTrackId);
+                  SonoraNativePlugin.emitPlaybackTick(curTrackId, curPositionMs, curDurationMs, false, curFavorite, false, null);
+              }
+
+              private void handleResume() {
+                  if (nativeAudioActive && mediaPlayer != null && playerPrepared && mediaPlayer.isPlaying() && curPlaying) {
                       return;
                   }
-                  artExecutor.execute(() -> {
+                  curPlaying = true;
+                  manageLocks(true);
+                  requestAudioFocus();
+                  if (nativeAudioActive && mediaPlayer != null && playerPrepared) {
                       try {
-                          HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
-                          conn.setConnectTimeout(5000);
-                          conn.setReadTimeout(5000);
+                          mediaPlayer.start();
+                          startTicker();
+                      } catch (Exception ignored) {}
+                  }
+                  updatePlaybackState();
+                  showOrUpdateNotification();
+                  SonoraNativePlugin.emitMediaAction("play", curPositionMs, curTrackId);
+                  SonoraNativePlugin.emitPlaybackTick(curTrackId, curPositionMs, curDurationMs, true, curFavorite, false, null);
+              }
+
+              private void handleSeek(long posMs) {
+                  curPositionMs = Math.max(0L, posMs);
+                  if (nativeAudioActive && mediaPlayer != null && playerPrepared) {
+                      try {
+                          mediaPlayer.seekTo((int) curPositionMs);
+                      } catch (Exception ignored) {}
+                  }
+                  updatePlaybackState();
+                  SonoraNativePlugin.emitMediaAction("seek", curPositionMs, curTrackId);
+                  SonoraNativePlugin.emitPlaybackTick(curTrackId, curPositionMs, curDurationMs, curPlaying, curFavorite, false, null);
+              }
+
+              private void handleNext() {
+                  if (!queue.isEmpty() && queueIndex + 1 < queue.size()) {
+                      queueIndex++;
+                      playQueueItem(queue.get(queueIndex));
+                      SonoraNativePlugin.emitMediaAction("next", 0L, curTrackId);
+                  } else {
+                      SonoraNativePlugin.emitMediaAction("next", -1L, curTrackId);
+                  }
+              }
+
+              private void handlePrev() {
+                  if (curPositionMs > 3000L) {
+                      handleSeek(0L);
+                      return;
+                  }
+                  if (!queue.isEmpty() && queueIndex - 1 >= 0) {
+                      queueIndex--;
+                      playQueueItem(queue.get(queueIndex));
+                      SonoraNativePlugin.emitMediaAction("prev", 0L, curTrackId);
+                  } else {
+                      SonoraNativePlugin.emitMediaAction("prev", -1L, curTrackId);
+                  }
+              }
+
+              private void playQueueItem(QueueItem q) {
+                  curTrackId = q.id;
+                  curUrl = q.url;
+                  curTitle = q.title;
+                  curArtist = q.artist;
+                  curAlbum = q.album;
+                  curFavorite = q.isFavorite;
+                  curDurationMs = q.durationMs;
+                  curPositionMs = 0L;
+                  if (q.coverUrl != null && !q.coverUrl.isEmpty() && !q.coverUrl.equals(curCoverUrl)) {
+                      curCoverUrl = q.coverUrl;
+                      curArtwork = null;
+                      loadArtworkAsync(q.coverUrl);
+                  }
+                  startNativeAudio(q.url);
+              }
+
+              private void startTicker() {
+                  tickHandler.removeCallbacks(tickRunnable);
+                  tickHandler.postDelayed(tickRunnable, 400L);
+              }
+
+              private void stopTicker() {
+                  tickHandler.removeCallbacks(tickRunnable);
+              }
+
+              private void releaseMediaPlayer() {
+                  stopTicker();
+                  playerPrepared = false;
+                  if (mediaPlayer != null) {
+                      try { mediaPlayer.reset(); } catch (Exception ignored) {}
+                      try { mediaPlayer.release(); } catch (Exception ignored) {}
+                      mediaPlayer = null;
+                  }
+              }
+
+              private void requestAudioFocus() {
+                  if (audioManager == null) return;
+                  try {
+                      AudioManager.OnAudioFocusChangeListener listener = focusChange -> {
+                          if (focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK) {
+                              if (mediaPlayer != null && playerPrepared) {
+                                  try { mediaPlayer.setVolume(0.25f, 0.25f); } catch (Exception ignored) {}
+                              }
+                          } else if (focusChange == AudioManager.AUDIOFOCUS_GAIN) {
+                              if (mediaPlayer != null && playerPrepared) {
+                                  try { mediaPlayer.setVolume(1.0f, 1.0f); } catch (Exception ignored) {}
+                              }
+                          } else if (focusChange == AudioManager.AUDIOFOCUS_LOSS || focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+                              handlePause();
+                          }
+                      };
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                          focusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                              .setAudioAttributes(new AudioAttributes.Builder()
+                                  .setUsage(AudioAttributes.USAGE_MEDIA)
+                                  .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                                  .build())
+                              .setOnAudioFocusChangeListener(listener)
+                              .build();
+                          audioManager.requestAudioFocus(focusRequest);
+                      } else {
+                          audioManager.requestAudioFocus(listener, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN);
+                      }
+                  } catch (Exception ignored) {}
+              }
+
+              private void manageLocks(boolean acquire) {
+                  try {
+                      if (wakeLock != null) {
+                          if (acquire && !wakeLock.isHeld()) wakeLock.acquire(2 * 60 * 60 * 1000L);
+                          else if (!acquire && wakeLock.isHeld()) wakeLock.release();
+                      }
+                      if (wifiLock != null) {
+                          if (acquire && !wifiLock.isHeld()) wifiLock.acquire();
+                          else if (!acquire && wifiLock.isHeld()) wifiLock.release();
+                      }
+                  } catch (Exception ignored) {}
+              }
+
+              private void loadArtworkAsync(final String urlStr) {
+                  if (urlStr == null || (!urlStr.startsWith("http://") && !urlStr.startsWith("https://"))) return;
+                  artExecutor.execute(() -> {
+                      HttpURLConnection conn = null;
+                      try {
+                          conn = (HttpURLConnection) new URL(urlStr).openConnection();
+                          conn.setConnectTimeout(6000);
+                          conn.setReadTimeout(6000);
+                          conn.setInstanceFollowRedirects(true);
                           conn.setRequestProperty("User-Agent", "Mozilla/5.0");
                           conn.connect();
-                          try (InputStream is = conn.getInputStream()) {
-                              Bitmap bmp = BitmapFactory.decodeStream(is);
-                              if (bmp != null) {
+                          byte[] rawBytes;
+                          try (InputStream is = conn.getInputStream();
+                               java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream()) {
+                              byte[] buf = new byte[8192];
+                              int n;
+                              int total = 0;
+                              while ((n = is.read(buf)) != -1 && total < 2 * 1024 * 1024) {
+                                  baos.write(buf, 0, n);
+                                  total += n;
+                              }
+                              rawBytes = baos.toByteArray();
+                          }
+                          if (rawBytes.length > 0 && urlStr.equals(curCoverUrl)) {
+                              BitmapFactory.Options bounds = new BitmapFactory.Options();
+                              bounds.inJustDecodeBounds = true;
+                              BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.length, bounds);
+                              int sample = 1;
+                              while (bounds.outWidth / sample > 512 || bounds.outHeight / sample > 512) {
+                                  sample *= 2;
+                              }
+                              BitmapFactory.Options opts = new BitmapFactory.Options();
+                              opts.inSampleSize = sample;
+                              opts.inPreferredConfig = Bitmap.Config.RGB_565;
+                              Bitmap bmp = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.length, opts);
+                              if (bmp != null && urlStr.equals(curCoverUrl)) {
                                   curArtwork = bmp;
                                   updateMetadata();
                                   showOrUpdateNotification();
                               }
                           }
-                      } catch (Exception ignored) {
+                      } catch (Throwable ignored) {
+                      } finally {
+                          if (conn != null) {
+                              try { conn.disconnect(); } catch (Exception ignored) {}
+                          }
                       }
                   });
               }
@@ -320,12 +674,8 @@ jobs:
                       .putString(MediaMetadataCompat.METADATA_KEY_TITLE, curTitle)
                       .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, curArtist)
                       .putString(MediaMetadataCompat.METADATA_KEY_ALBUM, curAlbum);
-                  if (curDurationMs > 0) {
-                      mb.putLong(MediaMetadataCompat.METADATA_KEY_DURATION, curDurationMs);
-                  }
-                  if (curArtwork != null) {
-                      mb.putBitmap(MediaMetadataCompat.METADATA_KEY_ALBUM_ART, curArtwork);
-                  }
+                  if (curDurationMs > 0) mb.putLong(MediaMetadataCompat.METADATA_KEY_DURATION, curDurationMs);
+                  if (curArtwork != null) mb.putBitmap(MediaMetadataCompat.METADATA_KEY_ALBUM_ART, curArtwork);
                   mediaSession.setMetadata(mb.build());
               }
 
@@ -348,9 +698,7 @@ jobs:
 
               private void showOrUpdateNotification() {
                   int piFlags = PendingIntent.FLAG_UPDATE_CURRENT;
-                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                      piFlags |= PendingIntent.FLAG_IMMUTABLE;
-                  }
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) piFlags |= PendingIntent.FLAG_IMMUTABLE;
 
                   Intent openApp = new Intent(this, MainActivity.class);
                   openApp.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
@@ -364,7 +712,6 @@ jobs:
 
                   int favIcon = curFavorite ? android.R.drawable.btn_star_big_on : android.R.drawable.btn_star_big_off;
                   int ppIcon = curPlaying ? android.R.drawable.ic_media_pause : android.R.drawable.ic_media_play;
-                  String ppLabel = curPlaying ? "Pausar" : "Reproducir";
 
                   NotificationCompat.Builder nb = new NotificationCompat.Builder(this, CHANNEL_ID)
                       .setSmallIcon(android.R.drawable.ic_media_play)
@@ -378,7 +725,7 @@ jobs:
                       .setShowWhen(false)
                       .addAction(favIcon, "Favorito", favPi)
                       .addAction(android.R.drawable.ic_media_previous, "Anterior", prevPi)
-                      .addAction(ppIcon, ppLabel, ppPi)
+                      .addAction(ppIcon, curPlaying ? "Pausar" : "Reproducir", ppPi)
                       .addAction(android.R.drawable.ic_media_next, "Siguiente", nextPi)
                       .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Cerrar", closePi)
                       .setStyle(new MediaStyle()
@@ -387,10 +734,7 @@ jobs:
                           .setShowCancelButton(true)
                           .setCancelButtonIntent(closePi));
 
-                  if (curArtwork != null) {
-                      nb.setLargeIcon(curArtwork);
-                  }
-
+                  if (curArtwork != null) nb.setLargeIcon(curArtwork);
                   Notification notif = nb.build();
                   try {
                       if (curPlaying) {
@@ -401,20 +745,13 @@ jobs:
                           }
                       } else {
                           NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
-                          if (nm != null) {
-                              nm.notify(NOTIF_ID, notif);
-                          }
-                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                              stopForeground(STOP_FOREGROUND_DETACH);
-                          } else {
-                              stopForeground(false);
-                          }
+                          if (nm != null) nm.notify(NOTIF_ID, notif);
+                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) stopForeground(STOP_FOREGROUND_DETACH);
+                          else stopForeground(false);
                       }
                   } catch (Exception ignored) {
                       NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
-                      if (nm != null) {
-                          nm.notify(NOTIF_ID, notif);
-                      }
+                      if (nm != null) nm.notify(NOTIF_ID, notif);
                   }
               }
 
@@ -425,17 +762,16 @@ jobs:
               }
 
               private void stopPlaybackService() {
-                  manageWakeLock(false);
+                  curPlaying = false;
+                  nativeAudioActive = false;
+                  releaseMediaPlayer();
+                  manageLocks(false);
                   try {
-                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                          stopForeground(STOP_FOREGROUND_REMOVE);
-                      } else {
-                          stopForeground(true);
-                      }
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) stopForeground(STOP_FOREGROUND_REMOVE);
+                      else stopForeground(true);
                       NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
                       if (nm != null) nm.cancel(NOTIF_ID);
-                  } catch (Exception ignored) {
-                  }
+                  } catch (Exception ignored) {}
                   stopSelf();
               }
 
@@ -446,12 +782,10 @@ jobs:
                           "Reproducción Sonora",
                           NotificationManager.IMPORTANCE_LOW
                       );
-                      ch.setDescription("Controles de reproducción fuera de la app y en pantalla bloqueada");
+                      ch.setDescription("Reproducción continua y controles fuera de la app");
                       ch.setShowBadge(false);
                       NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
-                      if (nm != null) {
-                          nm.createNotificationChannel(ch);
-                      }
+                      if (nm != null) nm.createNotificationChannel(ch);
                   }
               }
 
@@ -461,7 +795,8 @@ jobs:
 
               @Override
               public void onDestroy() {
-                  manageWakeLock(false);
+                  releaseMediaPlayer();
+                  manageLocks(false);
                   if (mediaSession != null) {
                       mediaSession.setActive(false);
                       mediaSession.release();
@@ -480,32 +815,44 @@ jobs:
           with open(os.path.join(pkg_dir, "SonoraMediaService.java"), "w", encoding="utf-8") as f:
               f.write(textwrap.dedent(service_code).lstrip())
 
-          # 4. SonoraNativePlugin.java (Capacitor Bridge: Direct YouTube + DownloadManager + MediaStyle Controls + Battery)
+          # 4. SonoraNativePlugin.java (Universal Streaming Downloader w/ MediaStore + Redirects + HLS + 6-Client YouTube Resolver + Native MediaPlayer Control)
           plugin_code = '''
           package app.sonora.multimedia;
 
-          import android.app.DownloadManager;
+          import android.content.ContentResolver;
+          import android.content.ContentValues;
           import android.content.Context;
           import android.content.Intent;
           import android.net.Uri;
           import android.os.Build;
           import android.os.Environment;
           import android.os.PowerManager;
+          import android.media.MediaScannerConnection;
+          import android.provider.MediaStore;
           import android.provider.Settings;
+          import com.getcapacitor.JSArray;
           import com.getcapacitor.JSObject;
           import com.getcapacitor.Plugin;
           import com.getcapacitor.PluginCall;
           import com.getcapacitor.PluginMethod;
           import com.getcapacitor.annotation.CapacitorPlugin;
+          import java.io.BufferedInputStream;
           import java.io.BufferedReader;
+          import java.io.File;
+          import java.io.FileOutputStream;
           import java.io.InputStream;
           import java.io.InputStreamReader;
           import java.io.OutputStream;
           import java.net.HttpURLConnection;
           import java.net.URL;
           import java.nio.charset.StandardCharsets;
+          import java.util.ArrayList;
+          import java.util.List;
+          import java.util.Map;
+          import java.util.concurrent.ConcurrentHashMap;
           import java.util.concurrent.ExecutorService;
           import java.util.concurrent.Executors;
+          import java.util.concurrent.atomic.AtomicBoolean;
           import org.json.JSONArray;
           import org.json.JSONObject;
 
@@ -513,6 +860,7 @@ jobs:
           public class SonoraNativePlugin extends Plugin {
               private static SonoraNativePlugin instance;
               private final ExecutorService executor = Executors.newCachedThreadPool();
+              private final Map<String, AtomicBoolean> cancelFlags = new ConcurrentHashMap<>();
 
               @Override
               public void load() {
@@ -520,23 +868,137 @@ jobs:
                   instance = this;
               }
 
-              public static void emitMediaAction(String action, long positionMs) {
+              public static void emitMediaAction(String action, long positionMs, String trackId) {
                   if (instance == null) return;
                   JSObject data = new JSObject();
                   data.put("action", action);
-                  if (positionMs >= 0L) {
-                      data.put("positionMs", positionMs);
-                  }
+                  if (positionMs >= 0L) data.put("positionMs", positionMs);
+                  if (trackId != null) data.put("trackId", trackId);
                   instance.notifyListeners("mediaAction", data);
+              }
+
+              public static void emitPlaybackTick(String trackId, long posMs, long durMs, boolean playing, boolean fav, boolean ended, String error) {
+                  if (instance == null) return;
+                  JSObject data = new JSObject();
+                  data.put("trackId", trackId);
+                  data.put("positionMs", posMs);
+                  data.put("durationMs", durMs);
+                  data.put("isPlaying", playing);
+                  data.put("isFavorite", fav);
+                  data.put("ended", ended);
+                  if (error != null) data.put("error", error);
+                  instance.notifyListeners("playbackTick", data);
+              }
+
+              private void emitDownloadProgress(String taskId, String status, long downloaded, long total, double pct, double speed, String localUri, String displayPath, String error) {
+                  JSObject data = new JSObject();
+                  data.put("taskId", taskId);
+                  data.put("status", status);
+                  data.put("downloadedBytes", downloaded);
+                  data.put("totalBytes", total);
+                  data.put("progress", pct);
+                  data.put("speedBytesPerSec", speed);
+                  if (localUri != null) data.put("localUri", localUri);
+                  if (displayPath != null) data.put("displayPath", displayPath);
+                  if (error != null) data.put("error", error);
+                  notifyListeners("downloadProgress", data);
+              }
+
+              @PluginMethod
+              public void playNativeAudio(PluginCall call) {
+                  Context ctx = getContext();
+                  if (ctx == null) { call.reject("no context"); return; }
+                  Intent i = new Intent(ctx, SonoraMediaService.class);
+                  i.setAction(SonoraMediaService.ACTION_PLAY_URL);
+                  i.putExtra("trackId", call.getString("trackId", ""));
+                  i.putExtra("url", call.getString("url", ""));
+                  i.putExtra("title", call.getString("title", "Sonora"));
+                  i.putExtra("artist", call.getString("artist", ""));
+                  i.putExtra("album", call.getString("album", "Sonora"));
+                  i.putExtra("coverUrl", call.getString("coverUrl", ""));
+                  i.putExtra("isFavorite", Boolean.TRUE.equals(call.getBoolean("isFavorite", false)));
+                  Long startMs = call.getLong("startMs", 0L);
+                  Long durMs = call.getLong("durationMs", 0L);
+                  i.putExtra("startMs", startMs != null ? startMs : 0L);
+                  i.putExtra("durationMs", durMs != null ? durMs : 0L);
+                  try {
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) ctx.startForegroundService(i);
+                      else ctx.startService(i);
+                  } catch (Exception ignored) {}
+                  JSObject ok = new JSObject();
+                  ok.put("ok", true);
+                  call.resolve(ok);
+              }
+
+              @PluginMethod
+              public void pauseNativeAudio(PluginCall call) {
+                  sendSimpleAction(SonoraMediaService.ACTION_PAUSE);
+                  call.resolve();
+              }
+
+              @PluginMethod
+              public void resumeNativeAudio(PluginCall call) {
+                  sendSimpleAction(SonoraMediaService.ACTION_RESUME);
+                  call.resolve();
+              }
+
+              @PluginMethod
+              public void stopNativeAudio(PluginCall call) {
+                  sendSimpleAction(SonoraMediaService.ACTION_STOP);
+                  call.resolve();
+              }
+
+              @PluginMethod
+              public void seekNativeAudio(PluginCall call) {
+                  Context ctx = getContext();
+                  if (ctx != null) {
+                      Intent i = new Intent(ctx, SonoraMediaService.class);
+                      i.setAction(SonoraMediaService.ACTION_SEEK);
+                      Long pos = call.getLong("positionMs", 0L);
+                      i.putExtra("positionMs", pos != null ? pos : 0L);
+                      try { ctx.startService(i); } catch (Exception ignored) {}
+                  }
+                  call.resolve();
+              }
+
+              @PluginMethod
+              public void setNativeQueue(PluginCall call) {
+                  try {
+                      JSArray arr = call.getArray("tracks");
+                      Integer idx = call.getInt("currentIndex", -1);
+                      SonoraMediaService.queue.clear();
+                      if (arr != null) {
+                          for (int k = 0; k < arr.length(); k++) {
+                              JSONObject o = arr.getJSONObject(k);
+                              SonoraMediaService.QueueItem qi = new SonoraMediaService.QueueItem();
+                              qi.id = o.optString("id", "");
+                              qi.url = o.optString("url", "");
+                              qi.title = o.optString("title", "Sonora");
+                              qi.artist = o.optString("artist", "");
+                              qi.album = o.optString("album", "Sonora");
+                              qi.coverUrl = o.optString("coverUrl", "");
+                              qi.isFavorite = o.optBoolean("isFavorite", false);
+                              qi.durationMs = o.optLong("durationMs", 0L);
+                              if (!qi.url.isEmpty()) SonoraMediaService.queue.add(qi);
+                          }
+                      }
+                      SonoraMediaService.queueIndex = idx != null ? idx : -1;
+                  } catch (Exception ignored) {}
+                  call.resolve();
+              }
+
+              private void sendSimpleAction(String action) {
+                  Context ctx = getContext();
+                  if (ctx == null) return;
+                  Intent i = new Intent(ctx, SonoraMediaService.class);
+                  i.setAction(action);
+                  try { ctx.startService(i); } catch (Exception ignored) {}
               }
 
               @PluginMethod
               public void updateMediaNotification(PluginCall call) {
                   Context ctx = getContext();
-                  if (ctx == null) {
-                      call.resolve();
-                      return;
-                  }
+                  if (ctx == null) { call.resolve(); return; }
                   Intent i = new Intent(ctx, SonoraMediaService.class);
                   i.setAction(SonoraMediaService.ACTION_UPDATE);
                   i.putExtra("title", call.getString("title", "Sonora"));
@@ -555,8 +1017,7 @@ jobs:
                       } else {
                           ctx.startService(i);
                       }
-                  } catch (Exception ignored) {
-                  }
+                  } catch (Exception ignored) {}
                   call.resolve();
               }
 
@@ -564,10 +1025,7 @@ jobs:
               public void hideMediaNotification(PluginCall call) {
                   Context ctx = getContext();
                   if (ctx != null) {
-                      try {
-                          ctx.stopService(new Intent(ctx, SonoraMediaService.class));
-                      } catch (Exception ignored) {
-                      }
+                      try { ctx.stopService(new Intent(ctx, SonoraMediaService.class)); } catch (Exception ignored) {}
                   }
                   call.resolve();
               }
@@ -582,84 +1040,298 @@ jobs:
                               Intent intent = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
                               intent.setData(Uri.parse("package:" + ctx.getPackageName()));
                               intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                              ctx.startActivity(intent);
+                              if (intent.resolveActivity(ctx.getPackageManager()) != null) {
+                                  ctx.startActivity(intent);
+                              }
                           }
                       }
-                  } catch (Exception ignored) {
-                  }
+                  } catch (Exception ignored) {}
+                  call.resolve();
+              }
+
+              @PluginMethod
+              public void cancelDownload(PluginCall call) {
+                  String taskId = call.getString("taskId", "");
+                  AtomicBoolean flag = cancelFlags.get(taskId);
+                  if (flag != null) flag.set(true);
                   call.resolve();
               }
 
               @PluginMethod
               public void downloadFile(PluginCall call) {
-                  String urlStr = call.getString("url", "");
-                  String filename = call.getString("filename", "sonora_media.mp3");
-                  String title = call.getString("title", filename);
-                  String artist = call.getString("artist", "Sonora");
-                  String mode = call.getString("mode", "audio");
-                  String mimeType = call.getString("mimeType", "video".equals(mode) ? "video/mp4" : "audio/mpeg");
+                  final String taskId = call.getString("taskId", "dl-" + System.currentTimeMillis());
+                  final String urlStr = call.getString("url", "");
+                  final String rawFilename = call.getString("filename", "sonora_media.mp3");
+                  final String mode = call.getString("mode", "audio");
+                  final String mimeType = call.getString("mimeType", "video".equals(mode) ? "video/mp4" : "audio/mpeg");
 
                   if (urlStr == null || urlStr.isEmpty()) {
-                      call.reject("URL vacía");
+                      JSObject err = new JSObject();
+                      err.put("started", false);
+                      err.put("error", "URL de descarga vacía");
+                      call.resolve(err);
                       return;
                   }
 
-                  try {
-                      Context ctx = getContext();
-                      DownloadManager dm = (DownloadManager) ctx.getSystemService(Context.DOWNLOAD_SERVICE);
-                      if (dm == null) {
-                          call.reject("DownloadManager no disponible");
-                          return;
-                      }
-                      String safeName = filename.replaceAll("[^a-zA-Z0-9._-]", "_");
-                      String dir = "video".equals(mode) ? Environment.DIRECTORY_MOVIES : Environment.DIRECTORY_MUSIC;
-                      String subPath = "Sonora/" + safeName;
+                  final String safeName = rawFilename.replaceAll("[^a-zA-Z0-9._-]", "_");
+                  final AtomicBoolean canceled = new AtomicBoolean(false);
+                  cancelFlags.put(taskId, canceled);
 
-                      DownloadManager.Request req = new DownloadManager.Request(Uri.parse(urlStr));
-                      req.setTitle(title);
-                      req.setDescription(artist + " · Sonora Offline");
-                      req.setMimeType(mimeType);
-                      req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
-                      req.setAllowedOverMetered(true);
-                      req.setAllowedOverRoaming(true);
-                      req.addRequestHeader("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/124.0.0.0 Mobile Safari/537.36");
-                      try {
-                          req.setDestinationInExternalPublicDir(dir, subPath);
-                      } catch (Exception e) {
-                          dir = Environment.DIRECTORY_DOWNLOADS;
-                          req.setDestinationInExternalPublicDir(dir, subPath);
-                      }
+                  JSObject started = new JSObject();
+                  started.put("started", true);
+                  started.put("path", ("video".equals(mode) ? "Movies/Sonora/" : "Music/Sonora/") + safeName);
+                  call.resolve(started);
 
-                      long id = dm.enqueue(req);
-                      JSObject ret = new JSObject();
-                      ret.put("started", true);
-                      ret.put("downloadId", id);
-                      ret.put("path", ("video".equals(mode) ? "Movies/" : "Music/") + subPath);
-                      call.resolve(ret);
-                  } catch (Exception e) {
-                      JSObject ret = new JSObject();
-                      ret.put("started", false);
-                      ret.put("error", e.getMessage());
-                      call.resolve(ret);
+                  executor.execute(() -> runDirectDownload(taskId, urlStr, safeName, mode, mimeType, canceled));
+              }
+
+              private HttpURLConnection openFollowingRedirects(String initialUrl, int maxHops) throws Exception {
+                  String current = initialUrl;
+                  for (int hop = 0; hop < maxHops; hop++) {
+                      HttpURLConnection conn = (HttpURLConnection) new URL(current).openConnection();
+                      conn.setInstanceFollowRedirects(false);
+                      conn.setConnectTimeout(15000);
+                      conn.setReadTimeout(30000);
+                      if (current.contains("googlevideo.com")) {
+                          conn.setRequestProperty("User-Agent", "com.google.android.youtube/19.45.4 (Linux; U; Android 14)");
+                      } else {
+                          conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/124.0.0.0 Mobile Safari/537.36");
+                      }
+                      conn.setRequestProperty("Accept", "*/*");
+                      conn.connect();
+                      int code = conn.getResponseCode();
+                      if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                          String loc = conn.getHeaderField("Location");
+                          conn.disconnect();
+                          if (loc == null || loc.isEmpty()) throw new Exception("Redirección sin destino");
+                          current = new URL(new URL(current), loc).toString();
+                          continue;
+                      }
+                      if (code < 200 || code >= 300) {
+                          conn.disconnect();
+                          throw new Exception("Servidor respondió HTTP " + code);
+                      }
+                      return conn;
                   }
+                  throw new Exception("Demasiadas redirecciones");
+              }
+
+              private void runDirectDownload(String taskId, String urlStr, String safeName, String mode, String mimeType, AtomicBoolean canceled) {
+                  Context ctx = getContext();
+                  if (ctx == null) {
+                      emitDownloadProgress(taskId, "error", 0, 0, 0, 0, null, null, "Contexto no disponible");
+                      return;
+                  }
+
+                  OutputStream out = null;
+                  Uri mediaStoreUri = null;
+                  File targetFile = null;
+                  String displayPath = ("video".equals(mode) ? "Movies/Sonora/" : "Music/Sonora/") + safeName;
+                  String finalLocalUri = null;
+
+                  try {
+                      // Create destination using MediaStore on Android 10+ (works on Xiaomi, Samsung, Motorola, Android 10-15!)
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                          ContentResolver cr = ctx.getContentResolver();
+                          ContentValues cv = new ContentValues();
+                          cv.put(MediaStore.MediaColumns.DISPLAY_NAME, safeName);
+                          cv.put(MediaStore.MediaColumns.MIME_TYPE, mimeType);
+                          cv.put(MediaStore.MediaColumns.RELATIVE_PATH, "video".equals(mode) ? Environment.DIRECTORY_MOVIES + "/Sonora" : Environment.DIRECTORY_MUSIC + "/Sonora");
+                          cv.put(MediaStore.MediaColumns.IS_PENDING, 1);
+
+                          Uri collection = "video".equals(mode)
+                              ? MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                              : MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY);
+                          try {
+                              mediaStoreUri = cr.insert(collection, cv);
+                              if (mediaStoreUri != null) {
+                                  out = cr.openOutputStream(mediaStoreUri);
+                                  finalLocalUri = mediaStoreUri.toString();
+                              }
+                          } catch (Exception ignored) {
+                              mediaStoreUri = null;
+                          }
+                      } else {
+                          File pubDir = new File(
+                              Environment.getExternalStoragePublicDirectory("video".equals(mode) ? Environment.DIRECTORY_MOVIES : Environment.DIRECTORY_MUSIC),
+                              "Sonora"
+                          );
+                          if (pubDir.exists() || pubDir.mkdirs()) {
+                              targetFile = new File(pubDir, safeName);
+                              out = new FileOutputStream(targetFile);
+                              finalLocalUri = Uri.fromFile(targetFile).toString();
+                          }
+                      }
+
+                      // Safe fallback 1: app-private external files dir (if mounted)
+                      if (out == null) {
+                          try {
+                              File privBase = ctx.getExternalFilesDir("video".equals(mode) ? Environment.DIRECTORY_MOVIES : Environment.DIRECTORY_MUSIC);
+                              if (privBase != null) {
+                                  File privDir = new File(privBase, "Sonora");
+                                  if (privDir.exists() || privDir.mkdirs()) {
+                                      targetFile = new File(privDir, safeName);
+                                      out = new FileOutputStream(targetFile);
+                                      finalLocalUri = Uri.fromFile(targetFile).toString();
+                                      displayPath = "Sonora/" + safeName;
+                                  }
+                              }
+                          } catch (Exception ignored) {
+                              out = null;
+                          }
+                      }
+
+                      // Safe fallback 2: internal app storage (works on 100% of Android devices even without SD/permissions)
+                      if (out == null) {
+                          File intDir = new File(ctx.getFilesDir(), "Sonora");
+                          if (!intDir.exists()) intDir.mkdirs();
+                          targetFile = new File(intDir, safeName);
+                          out = new FileOutputStream(targetFile);
+                          finalLocalUri = Uri.fromFile(targetFile).toString();
+                          displayPath = "Sonora (Interno)/" + safeName;
+                      }
+
+                      long downloaded = 0L;
+                      long totalBytes = 0L;
+                      long startMs = System.currentTimeMillis();
+                      long lastEmitMs = 0L;
+
+                      if (urlStr.toLowerCase().contains(".m3u8")) {
+                          // Basic HLS segment downloader so .m3u8 links also save offline!
+                          List<String> segUrls = resolveHlsSegments(urlStr);
+                          if (segUrls.isEmpty()) throw new Exception("No se encontraron segmentos HLS");
+                          int idx = 0;
+                          for (String seg : segUrls) {
+                              if (canceled.get()) throw new Exception("CANCELED");
+                              HttpURLConnection sc = openFollowingRedirects(seg, 6);
+                              try (InputStream is = new BufferedInputStream(sc.getInputStream())) {
+                                  byte[] buf = new byte[32768];
+                                  int n;
+                                  while ((n = is.read(buf)) != -1) {
+                                      if (canceled.get()) throw new Exception("CANCELED");
+                                      out.write(buf, 0, n);
+                                      downloaded += n;
+                                  }
+                              } finally {
+                                  sc.disconnect();
+                              }
+                              idx++;
+                              double pct = (idx * 100.0) / segUrls.size();
+                              double elapsed = Math.max(0.2, (System.currentTimeMillis() - startMs) / 1000.0);
+                              emitDownloadProgress(taskId, "downloading", downloaded, downloaded, Math.min(99, pct), downloaded / elapsed, null, displayPath, null);
+                          }
+                          totalBytes = downloaded;
+                      } else {
+                          HttpURLConnection conn = openFollowingRedirects(urlStr, 8);
+                          totalBytes = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N
+                              ? conn.getContentLengthLong()
+                              : conn.getContentLength();
+                          if (totalBytes < 0) totalBytes = 0;
+
+                          try (InputStream is = new BufferedInputStream(conn.getInputStream())) {
+                              byte[] buf = new byte[65536];
+                              int n;
+                              while ((n = is.read(buf)) != -1) {
+                                  if (canceled.get()) throw new Exception("CANCELED");
+                                  out.write(buf, 0, n);
+                                  downloaded += n;
+                                  long now = System.currentTimeMillis();
+                                  if (now - lastEmitMs >= 300) {
+                                      lastEmitMs = now;
+                                      double elapsed = Math.max(0.2, (now - startMs) / 1000.0);
+                                      double speed = downloaded / elapsed;
+                                      double pct = totalBytes > 0 ? Math.min(99, (downloaded * 100.0) / totalBytes) : 50;
+                                      emitDownloadProgress(taskId, "downloading", downloaded, totalBytes, pct, speed, null, displayPath, null);
+                                  }
+                              }
+                          } finally {
+                              conn.disconnect();
+                          }
+                          if (totalBytes <= 0) totalBytes = downloaded;
+                      }
+
+                      out.flush();
+                      out.close();
+                      out = null;
+
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && mediaStoreUri != null) {
+                          ContentValues doneCv = new ContentValues();
+                          doneCv.put(MediaStore.MediaColumns.IS_PENDING, 0);
+                          ctx.getContentResolver().update(mediaStoreUri, doneCv, null, null);
+                      } else if (targetFile != null && targetFile.exists()) {
+                          try {
+                              MediaScannerConnection.scanFile(
+                                  ctx,
+                                  new String[] { targetFile.getAbsolutePath() },
+                                  new String[] { mimeType },
+                                  null
+                              );
+                          } catch (Exception ignored) {}
+                      }
+
+                      if (downloaded == 0) throw new Exception("El archivo descargado está vacío");
+
+                      emitDownloadProgress(taskId, "completed", downloaded, totalBytes, 100, 0, finalLocalUri, displayPath, null);
+                  } catch (Exception e) {
+                      try { if (out != null) out.close(); } catch (Exception ignored) {}
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && mediaStoreUri != null) {
+                          try { ctx.getContentResolver().delete(mediaStoreUri, null, null); } catch (Exception ignored) {}
+                      }
+                      if (targetFile != null && targetFile.exists()) {
+                          try { targetFile.delete(); } catch (Exception ignored) {}
+                      }
+                      if ("CANCELED".equals(e.getMessage())) {
+                          emitDownloadProgress(taskId, "canceled", 0, 0, 0, 0, null, null, null);
+                      } else {
+                          emitDownloadProgress(taskId, "error", 0, 0, 0, 0, null, null, e.getMessage() != null ? e.getMessage() : "Error al descargar");
+                      }
+                  } finally {
+                      cancelFlags.remove(taskId);
+                  }
+              }
+
+              private List<String> resolveHlsSegments(String m3u8Url) throws Exception {
+                  HttpURLConnection conn = openFollowingRedirects(m3u8Url, 6);
+                  List<String> lines = new ArrayList<>();
+                  try (BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+                      String line;
+                      while ((line = br.readLine()) != null) {
+                          line = line.trim();
+                          if (!line.isEmpty() && !line.startsWith("#")) lines.add(line);
+                      }
+                  } finally {
+                      conn.disconnect();
+                  }
+                  if (lines.isEmpty()) return lines;
+                  String base = m3u8Url;
+                  String last = lines.get(lines.size() - 1);
+                  if (last.contains(".m3u8")) {
+                      String nested = new URL(new URL(base), last).toString();
+                      return resolveHlsSegments(nested);
+                  }
+                  List<String> resolved = new ArrayList<>();
+                  for (String l : lines) {
+                      resolved.add(new URL(new URL(base), l).toString());
+                  }
+                  return resolved;
               }
 
               @PluginMethod
               public void resolveYoutube(PluginCall call) {
                   final String videoId = call.getString("videoId", "");
-                  if (videoId == null || videoId.isEmpty()) {
-                      call.reject("videoId vacío");
-                      return;
-                  }
+                  if (videoId == null || videoId.isEmpty()) { call.reject("videoId vacío"); return; }
                   executor.execute(() -> {
                       String[][] clients = new String[][] {
-                          { "ANDROID", "19.29.37", "com.google.android.youtube/19.29.37 (Linux; U; Android 14)" },
-                          { "ANDROID_TESTSUITE", "1.9", "com.google.android.youtube/1.9" },
-                          { "IOS", "19.29.1", "com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X)" }
+                          { "ANDROID_VR", "1.60.19", "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip", "28" },
+                          { "IOS", "19.29.1", "com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X)", "5" },
+                          { "ANDROID_MUSIC", "7.21.50", "com.google.android.apps.youtube.music/7.21.50 (Linux; U; Android 14)", "21" },
+                          { "ANDROID", "19.45.4", "com.google.android.youtube/19.45.4 (Linux; U; Android 14)", "3" },
+                          { "TVHTML5_SIMPLY_EMBEDDED_PLAYER", "2.0", "Mozilla/5.0 (SMART-TV; Linux; Tizen 6.0) AppleWebKit/538.1", "85" },
+                          { "ANDROID_TESTSUITE", "1.9", "com.google.android.youtube/1.9", "30" }
                       };
                       for (String[] c : clients) {
                           try {
-                              JSONObject res = queryInnertubePlayer(videoId, c[0], c[1], c[2]);
+                              JSONObject res = queryInnertubePlayer(videoId, c[0], c[1], c[2], c[3]);
                               if (res != null) {
                                   String audioUrl = res.optString("audioUrl", "");
                                   String videoUrl = res.optString("videoUrl", "");
@@ -674,8 +1346,7 @@ jobs:
                                       return;
                                   }
                               }
-                          } catch (Exception ignored) {
-                          }
+                          } catch (Exception ignored) {}
                       }
                       JSObject empty = new JSObject();
                       empty.put("directYoutube", false);
@@ -683,7 +1354,7 @@ jobs:
                   });
               }
 
-              private JSONObject queryInnertubePlayer(String videoId, String clientName, String clientVersion, String userAgent) throws Exception {
+              private JSONObject queryInnertubePlayer(String videoId, String clientName, String clientVersion, String userAgent, String xClientId) throws Exception {
                   URL url = new URL("https://www.youtube.com/youtubei/v1/player?prettyPrint=false");
                   HttpURLConnection conn = (HttpURLConnection) url.openConnection();
                   conn.setRequestMethod("POST");
@@ -692,6 +1363,8 @@ jobs:
                   conn.setDoOutput(true);
                   conn.setRequestProperty("Content-Type", "application/json");
                   conn.setRequestProperty("User-Agent", userAgent);
+                  conn.setRequestProperty("X-YouTube-Client-Name", xClientId);
+                  conn.setRequestProperty("X-YouTube-Client-Version", clientVersion);
 
                   JSONObject client = new JSONObject();
                   client.put("clientName", clientName);
@@ -712,18 +1385,18 @@ jobs:
                       os.write(body.toString().getBytes(StandardCharsets.UTF_8));
                   }
 
-                  int code = conn.getResponseCode();
-                  if (code < 200 || code >= 300) return null;
+                  int code;
+                  try {
+                      code = conn.getResponseCode();
+                      if (code < 200 || code >= 300) return null;
 
-                  StringBuilder sb = new StringBuilder();
-                  try (InputStream is = conn.getInputStream();
-                       BufferedReader br = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8))) {
-                      String line;
-                      while ((line = br.readLine()) != null) {
-                          sb.append(line);
+                      StringBuilder sb = new StringBuilder();
+                      try (InputStream is = conn.getInputStream();
+                           BufferedReader br = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8))) {
+                          String line;
+                          while ((line = br.readLine()) != null) sb.append(line);
                       }
-                  }
-                  JSONObject json = new JSONObject(sb.toString());
+                      JSONObject json = new JSONObject(sb.toString());
                   JSONObject streaming = json.optJSONObject("streamingData");
                   if (streaming == null) return null;
 
@@ -764,9 +1437,7 @@ jobs:
                           }
                       }
                   }
-                  if (bestAudioUrl.isEmpty() && !bestVideoUrl.isEmpty()) {
-                      bestAudioUrl = bestVideoUrl;
-                  }
+                  if (bestAudioUrl.isEmpty() && !bestVideoUrl.isEmpty()) bestAudioUrl = bestVideoUrl;
 
                   JSONObject details = json.optJSONObject("videoDetails");
                   JSONObject out = new JSONObject();
@@ -776,14 +1447,17 @@ jobs:
                       out.put("title", details.optString("title", ""));
                       out.put("duration", details.optInt("lengthSeconds", 0));
                   }
-                  return out;
+                      return out;
+                  } finally {
+                      try { conn.disconnect(); } catch (Exception ignored) {}
+                  }
               }
           }
           '''
           with open(os.path.join(pkg_dir, "SonoraNativePlugin.java"), "w", encoding="utf-8") as f:
               f.write(textwrap.dedent(plugin_code).lstrip())
 
-          # 5. MainActivity.java (Registers SonoraNativePlugin + Safe Runtime Permissions + WebView Setup)
+          # 5. MainActivity.java
           java_code = '''
           package app.sonora.multimedia;
 
@@ -811,30 +1485,42 @@ jobs:
                   configureWebView();
               }
 
+              @Override
+              public void onResume() {
+                  super.onResume();
+                  try {
+                      if (getBridge() != null && getBridge().getWebView() != null) {
+                          getBridge().getWebView().resumeTimers();
+                      }
+                  } catch (Exception ignored) {}
+              }
+
               private void requestSonoraPermissions() {
-                  List<String> needed = new ArrayList<>();
-                  if (Build.VERSION.SDK_INT >= 33) {
-                      if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_MEDIA_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-                          needed.add(Manifest.permission.READ_MEDIA_AUDIO);
+                  try {
+                      List<String> needed = new ArrayList<>();
+                      if (Build.VERSION.SDK_INT >= 33) {
+                          if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_MEDIA_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                              needed.add(Manifest.permission.READ_MEDIA_AUDIO);
+                          }
+                          if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_MEDIA_VIDEO) != PackageManager.PERMISSION_GRANTED) {
+                              needed.add(Manifest.permission.READ_MEDIA_VIDEO);
+                          }
+                          if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                              needed.add(Manifest.permission.POST_NOTIFICATIONS);
+                          }
+                      } else {
+                          if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
+                              needed.add(Manifest.permission.READ_EXTERNAL_STORAGE);
+                          }
+                          if (Build.VERSION.SDK_INT <= 29 &&
+                              ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
+                              needed.add(Manifest.permission.WRITE_EXTERNAL_STORAGE);
+                          }
                       }
-                      if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_MEDIA_VIDEO) != PackageManager.PERMISSION_GRANTED) {
-                          needed.add(Manifest.permission.READ_MEDIA_VIDEO);
+                      if (!needed.isEmpty()) {
+                          ActivityCompat.requestPermissions(this, needed.toArray(new String[0]), PERM_REQUEST_CODE);
                       }
-                      if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-                          needed.add(Manifest.permission.POST_NOTIFICATIONS);
-                      }
-                  } else {
-                      if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
-                          needed.add(Manifest.permission.READ_EXTERNAL_STORAGE);
-                      }
-                      if (Build.VERSION.SDK_INT <= 29 &&
-                          ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
-                          needed.add(Manifest.permission.WRITE_EXTERNAL_STORAGE);
-                      }
-                  }
-                  if (!needed.isEmpty()) {
-                      ActivityCompat.requestPermissions(this, needed.toArray(new String[0]), PERM_REQUEST_CODE);
-                  }
+                  } catch (Exception ignored) {}
               }
 
               private void configureWebView() {
@@ -848,20 +1534,22 @@ jobs:
                           settings.setMediaPlaybackRequiresUserGesture(false);
                           settings.setAllowFileAccess(true);
                           settings.setAllowContentAccess(true);
+                          settings.setLoadWithOverviewMode(true);
+                          settings.setUseWideViewPort(true);
+                          settings.setCacheMode(WebSettings.LOAD_DEFAULT);
                           if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
                               settings.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
                               CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true);
                           }
                       }
-                  } catch (Exception ignored) {
-                  }
+                  } catch (Exception ignored) {}
               }
           }
           '''
           with open(os.path.join(pkg_dir, "MainActivity.java"), "w", encoding="utf-8") as f:
               f.write(textwrap.dedent(java_code).lstrip())
 
-          # 6. Patch android/variables.gradle for broad Android 6.0 (API 23) through Android 15 (API 35) compatibility
+          # 6. Patch variables.gradle (Android 6.0 - 15)
           vars_path = "android/variables.gradle"
           if os.path.exists(vars_path):
               with open(vars_path, "r", encoding="utf-8") as f:
@@ -871,7 +1559,7 @@ jobs:
               with open(vars_path, "w", encoding="utf-8") as f:
                   f.write(vg)
 
-          # 7. Patch android/app/build.gradle to add androidx.media:media:1.7.0 (MediaStyle notification support)
+          # 7. Patch android/app/build.gradle (androidx.media + universal ABI + v1/v2 signing + multiDex)
           app_gradle = "android/app/build.gradle"
           if os.path.exists(app_gradle):
               with open(app_gradle, "r", encoding="utf-8") as f:
@@ -880,6 +1568,18 @@ jobs:
                   ag = ag.replace(
                       "dependencies {",
                       "dependencies {\n    implementation 'androidx.media:media:1.7.0'",
+                      1
+                  )
+              if "multiDexEnabled" not in ag and "defaultConfig {" in ag:
+                  ag = ag.replace(
+                      "defaultConfig {",
+                      "defaultConfig {\n        multiDexEnabled true",
+                      1
+                  )
+              if "enableV1Signing" not in ag and "android {" in ag:
+                  ag = ag.replace(
+                      "android {",
+                      "android {\n    signingConfigs {\n        debug {\n            enableV1Signing true\n            enableV2Signing true\n        }\n    }\n    splits {\n        abi {\n            enable false\n        }\n    }",
                       1
                   )
               with open(app_gradle, "w", encoding="utf-8") as f:

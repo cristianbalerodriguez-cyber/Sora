@@ -41,16 +41,27 @@ import {
   deleteKvBlob,
 } from './services/db';
 import { sonoraDsp } from './services/audioEngine';
-import { isBackendAvailable, resolvePlayableUrl } from './services/clientMediaApi';
+import { isBackendAvailable, resolvePlayableUrl, resolveYoutubeSmart } from './services/clientMediaApi';
 import {
   PermissionState,
   checkMediaDownloadPermissions,
+  hasNativeDownloader,
+  hasNativeMediaEngine,
   isLocalWebviewWithoutBackend,
   isNativeAndroid,
+  nativeCancelDownload,
   nativeDownloadFile,
   nativeHideMediaNotification,
+  nativePauseAudio,
+  nativePlayAudio,
+  nativeResumeAudio,
+  nativeSeekAudio,
+  nativeSetQueue,
+  nativeStopAudio,
   nativeUpdateMediaNotification,
+  onNativeDownloadProgress,
   onNativeMediaAction,
+  onNativePlaybackTick,
   requestMediaDownloadPermissions,
   saveBlobToDeviceStorage,
 } from './services/nativeAndroid';
@@ -413,8 +424,17 @@ export default function App() {
     setIsPlaying((prev) => !prev);
   }, []);
 
+  const isNativeAudioActiveRef = useRef<boolean>(false);
+  const nativeLoadedTrackIdRef = useRef<string | null>(null);
+  const nativeLoadedUrlRef = useRef<string | null>(null);
+
   const handleSeek = useCallback(
     (seconds: number) => {
+      if (isNativeAudioActiveRef.current) {
+        nativeSeekAudio(seconds * 1000);
+        setCurrentTime(seconds);
+        return;
+      }
       if (isYoutubePlayback && ytPlayerRef.current && ytReadyRef.current) {
         if (typeof ytPlayerRef.current.seekTo === 'function') ytPlayerRef.current.seekTo(seconds, true);
         setCurrentTime(seconds);
@@ -529,20 +549,99 @@ export default function App() {
     return () => clearInterval(timer);
   }, [isYoutubePlayback]);
 
-  // Load standard HTML5 Audio / Video source + HLS.js
+  // Sync queue into native Android background service so Next/Prev/Auto-Advance work with screen off
+  useEffect(() => {
+    if (!hasNativeMediaEngine()) return;
+    const playable = queue
+      .map((t) => {
+        const raw = resolvePlayableUrl(t.audioUrl || t.videoUrl || '');
+        if (!raw || raw.startsWith('blob:') || raw.startsWith('/api/')) return null;
+        return {
+          id: t.id,
+          url: raw,
+          title: t.title,
+          artist: t.artist,
+          album: t.album,
+          coverUrl: t.coverUrl,
+          isFavorite: Boolean(t.isFavorite),
+          durationMs: Math.round((t.duration || 0) * 1000),
+        };
+      })
+      .filter((x): x is NonNullable<typeof x> => Boolean(x));
+    const idx = playable.findIndex((x) => x.id === currentTrack?.id);
+    nativeSetQueue(playable, idx);
+  }, [queue, currentTrack?.id]);
+
+  // Load Native Android MediaPlayer (background audio) OR HTML5 Audio/Video + HLS.js
   useEffect(() => {
     const audioEl = audioRef.current;
     const videoEl = videoRef.current;
 
     if (isYoutubePlayback) {
+      isNativeAudioActiveRef.current = false;
       audioEl?.pause();
       videoEl?.pause();
+      nativeStopAudio();
       return;
     }
 
     if (!currentTrack) return;
 
     const useRealVideoEl = Boolean(playerMode === 'video' && currentTrack.videoUrl && fullPlayerOpen);
+    const rawSrc = useRealVideoEl
+      ? currentTrack.videoUrl!
+      : currentTrack.audioUrl || currentTrack.videoUrl || '';
+    const src = resolvePlayableUrl(rawSrc);
+    if (!src) return;
+
+    // On Android APK: play audio streams & downloaded files NATIVELY inside SonoraMediaService!
+    // Continues playing reliably outside the app & screen off with a real advancing notification timer.
+    const canUseNative =
+      hasNativeMediaEngine() &&
+      !useRealVideoEl &&
+      !currentTrack.isHls &&
+      (/^(https?|content|file):\/\//i.test(src));
+
+    if (canUseNative) {
+      audioEl?.pause();
+      videoEl?.pause();
+      isNativeAudioActiveRef.current = true;
+
+      const trackChanged =
+        nativeLoadedTrackIdRef.current !== currentTrack.id ||
+        nativeLoadedUrlRef.current !== src;
+
+      if (isPlaying) {
+        if (trackChanged) {
+          nativeLoadedTrackIdRef.current = currentTrack.id;
+          nativeLoadedUrlRef.current = src;
+          nativePlayAudio({
+            trackId: currentTrack.id,
+            url: src,
+            title: currentTrack.title,
+            artist: currentTrack.artist,
+            album: currentTrack.album,
+            coverUrl: currentTrack.coverUrl,
+            isFavorite: Boolean(currentTrack.isFavorite),
+            startMs: 0,
+            durationMs: Math.round((currentTrack.duration || 0) * 1000),
+          });
+        } else {
+          nativeResumeAudio();
+        }
+      } else if (!trackChanged) {
+        nativePauseAudio();
+      }
+      return;
+    }
+
+    // Standard Web / HTML5 Video playback path
+    if (isNativeAudioActiveRef.current) {
+      isNativeAudioActiveRef.current = false;
+      nativeLoadedTrackIdRef.current = null;
+      nativeLoadedUrlRef.current = null;
+      nativeStopAudio();
+    }
 
     if (hlsRef.current) {
       hlsRef.current.destroy();
@@ -551,19 +650,8 @@ export default function App() {
 
     const activeEl: HTMLMediaElement | null = useRealVideoEl ? videoEl : audioEl;
     const inactiveEl: HTMLMediaElement | null = useRealVideoEl ? audioEl : videoEl;
-
-    if (inactiveEl) {
-      inactiveEl.pause();
-    }
-
+    if (inactiveEl) inactiveEl.pause();
     if (!activeEl) return;
-
-    const rawSrc = useRealVideoEl
-      ? currentTrack.videoUrl!
-      : currentTrack.audioUrl || currentTrack.videoUrl || '';
-
-    const src = resolvePlayableUrl(rawSrc);
-    if (!src) return;
 
     const needsLoad = activeEl.getAttribute('data-sonora-src') !== src;
     if (needsLoad) {
@@ -669,12 +757,11 @@ export default function App() {
     }
   }, [currentTrack, isPlaying, handlePrev, handleNext, handleSeek, currentTime, duration]);
 
-  // Native Android lockscreen & notification shade media control card (MediaStyle)
+  // Native Android lockscreen & notification shade media control card (metadata fallback for Video/YouTube)
   const nativeNotifThrottleRef = useRef<number>(0);
   useEffect(() => {
-    if (!currentTrack || !isNativeAndroid()) return;
+    if (!currentTrack || !isNativeAndroid() || isNativeAudioActiveRef.current) return;
     const now = Date.now();
-    // Throttle position updates slightly while playing so we don't spam the Capacitor bridge
     if (isPlaying && now - nativeNotifThrottleRef.current < 900) return;
     nativeNotifThrottleRef.current = now;
     nativeUpdateMediaNotification({
@@ -696,23 +783,184 @@ export default function App() {
   handleSeekRef.current = handleSeek;
   const currentTrackIdRef = useRef(currentTrack?.id);
   currentTrackIdRef.current = currentTrack?.id;
+  const tracksRef = useRef(tracks);
+  tracksRef.current = tracks;
+  const queueRef = useRef(queue);
+  queueRef.current = queue;
+
+  // Keep notification favorite icon in sync when toggled inside the app during native audio playback
+  useEffect(() => {
+    if (!currentTrack || !isNativeAndroid() || !isNativeAudioActiveRef.current) return;
+    nativeUpdateMediaNotification({
+      title: currentTrack.title,
+      artist: currentTrack.artist,
+      album: currentTrack.album,
+      coverUrl: currentTrack.coverUrl,
+      isPlaying,
+      isFavorite: Boolean(currentTrack.isFavorite),
+      positionMs: Math.max(0, Math.round(currentTime * 1000)),
+      durationMs: Math.max(0, Math.round((duration || currentTrack.duration || 0) * 1000)),
+    });
+  }, [currentTrack?.id, currentTrack?.isFavorite]);
 
   useEffect(() => {
     if (!isNativeAndroid()) return;
-    return onNativeMediaAction((ev) => {
+    const syncNativeTrackRefs = (trackId: string) => {
+      nativeLoadedTrackIdRef.current = trackId;
+      const found =
+        queueRef.current.find((t) => t.id === trackId) ||
+        tracksRef.current.find((t) => t.id === trackId);
+      if (found) {
+        const resolved = resolvePlayableUrl(found.audioUrl || found.videoUrl || '');
+        if (resolved) nativeLoadedUrlRef.current = resolved;
+      }
+    };
+
+    const offAction = onNativeMediaAction((ev) => {
       if (ev.action === 'play') setIsPlaying(true);
       else if (ev.action === 'pause') setIsPlaying(false);
-      else if (ev.action === 'next') handleNextRef.current();
-      else if (ev.action === 'prev') handlePrevRef.current();
-      else if (ev.action === 'seek' && typeof ev.positionMs === 'number') {
-        handleSeekRef.current(Math.max(0, ev.positionMs / 1000));
+      else if (ev.action === 'next') {
+        if (ev.trackId && ev.trackId !== currentTrackIdRef.current) {
+          syncNativeTrackRefs(ev.trackId);
+          setCurrentTrackId(ev.trackId);
+          setCurrentTime(0);
+          setIsPlaying(true);
+        } else {
+          handleNextRef.current();
+        }
+      } else if (ev.action === 'prev') {
+        if (ev.trackId && ev.trackId !== currentTrackIdRef.current) {
+          syncNativeTrackRefs(ev.trackId);
+          setCurrentTrackId(ev.trackId);
+          setCurrentTime(0);
+          setIsPlaying(true);
+        } else {
+          handlePrevRef.current();
+        }
+      } else if (ev.action === 'seek' && typeof ev.positionMs === 'number') {
+        setCurrentTime(Math.max(0, ev.positionMs / 1000));
+        if (!isNativeAudioActiveRef.current) {
+          handleSeekRef.current(Math.max(0, ev.positionMs / 1000));
+        }
       } else if (ev.action === 'favorite' && currentTrackIdRef.current) {
         handleToggleFavoriteRef.current(currentTrackIdRef.current);
       } else if (ev.action === 'close') {
         setIsPlaying(false);
+        isNativeAudioActiveRef.current = false;
+        nativeLoadedTrackIdRef.current = null;
+        nativeLoadedUrlRef.current = null;
         nativeHideMediaNotification();
       }
     });
+
+    const offTick = onNativePlaybackTick((tick) => {
+      if (tick.trackId && tick.trackId !== currentTrackIdRef.current) {
+        syncNativeTrackRefs(tick.trackId);
+        setCurrentTrackId(tick.trackId);
+      }
+      if (Number.isFinite(tick.positionMs)) setCurrentTime(Math.max(0, tick.positionMs / 1000));
+      if (Number.isFinite(tick.durationMs) && tick.durationMs > 0) setDuration(tick.durationMs / 1000);
+      setIsPlaying(Boolean(tick.isPlaying));
+      if (tick.ended && !hasNativeMediaEngine()) {
+        handleNextRef.current();
+      }
+    });
+
+    const offDownload = onNativeDownloadProgress((ev) => {
+      setDownloadTasks((prev) =>
+        prev.map((t) => {
+          if (t.id !== ev.taskId) return t;
+          if (ev.status === 'downloading') {
+            return {
+              ...t,
+              status: 'downloading',
+              downloadedBytes: ev.downloadedBytes,
+              totalBytes: ev.totalBytes > 0 ? ev.totalBytes : t.totalBytes,
+              progress: ev.progress,
+              speedBytesPerSec: ev.speedBytesPerSec,
+            };
+          }
+          if (ev.status === 'completed') {
+            const localUri = ev.localUri || '';
+            if (localUri) {
+              setTracks((prevTracks) => {
+                const exists = prevTracks.some((tr) => tr.id === t.mediaId);
+                if (exists) {
+                  return prevTracks.map((tr) =>
+                    tr.id === t.mediaId
+                      ? {
+                          ...tr,
+                          isDownloaded: true,
+                          isFullTrack: true,
+                          sizeBytes: ev.downloadedBytes || tr.sizeBytes,
+                          audioUrl: t.mode === 'audio' ? localUri : tr.audioUrl || localUri,
+                          videoUrl: t.mode === 'video' ? localUri : tr.videoUrl,
+                          hasVideo: tr.hasVideo || t.mode === 'video',
+                          sourceUrl: localUri,
+                        }
+                      : tr
+                  );
+                }
+                return [
+                  {
+                    id: t.mediaId,
+                    title: t.title,
+                    artist: t.artist,
+                    album: 'Descargas',
+                    year: new Date().getFullYear(),
+                    duration: 0,
+                    genre: t.mode === 'video' ? 'Video descargado' : 'Audio descargado',
+                    coverUrl: t.coverUrl,
+                    accentColor: '#1DB954',
+                    audioUrl: localUri,
+                    videoUrl: t.mode === 'video' ? localUri : undefined,
+                    hasVideo: t.mode === 'video',
+                    format: `${t.formatLabel} ${t.qualityLabel}`,
+                    sizeBytes: ev.downloadedBytes,
+                    isDownloaded: true,
+                    isFullTrack: true,
+                    sourceUrl: localUri,
+                    addedAt: Date.now(),
+                  },
+                  ...prevTracks,
+                ];
+              });
+            }
+            setNotifications((prevNotifs) => [
+              {
+                id: `dl-ok-${Date.now()}`,
+                title: 'Descarga completa',
+                detail: `${t.title} guardada sin conexión en ${ev.displayPath || 'Sonora'}.`,
+                timestamp: Date.now(),
+                read: false,
+              },
+              ...prevNotifs,
+            ]);
+            return {
+              ...t,
+              status: 'completed',
+              progress: 100,
+              downloadedBytes: ev.downloadedBytes,
+              totalBytes: ev.totalBytes > 0 ? ev.totalBytes : ev.downloadedBytes,
+            };
+          }
+          if (ev.status === 'canceled') {
+            return { ...t, status: 'paused' };
+          }
+          return {
+            ...t,
+            status: 'error',
+            errorMessage: ev.error || 'No se pudo completar la descarga.',
+          };
+        })
+      );
+    });
+
+    return () => {
+      offAction();
+      offTick();
+      offDownload();
+    };
   }, []);
 
   const handlePlayTrack = useCallback((track: MediaItem, mode: 'audio' | 'video' = 'audio') => {
@@ -817,7 +1065,7 @@ export default function App() {
 
       try {
         // Strip /api/proxy wrapper if present so backend or standalone APK fetches clean upstream URL
-        let rawSource = task.sourceUrl;
+        let rawSource = task.sourceUrl || '';
         if (rawSource.startsWith('/api/proxy?url=')) {
           rawSource = decodeURIComponent(rawSource.replace('/api/proxy?url=', ''));
         }
@@ -830,16 +1078,37 @@ export default function App() {
 
         const useBackend = await isBackendAvailable();
 
-        // Inside standalone Android APK: use native DownloadManager FIRST for full-length MP3/M4A/MP4 files
-        // of ANY size (zero WebView RAM bloat, zero base64 limit, native progress bar notification!)
-        if (!useBackend && isNativeAndroid() && task.saveToDevice && /^https?:\/\//i.test(rawSource)) {
+        // Auto-resolve missing URLs, relative /api/ URLs (when no backend exists), or YouTube web links!
+        if (
+          !rawSource ||
+          (!useBackend && rawSource.startsWith('/api/')) ||
+          /youtube\.com\/|youtu\.be\//i.test(rawSource)
+        ) {
+          const ytMatch = /(?:v=|youtu\.be\/|shorts\/)([a-zA-Z0-9_-]{11})/.exec(rawSource);
+          const ytId = ytMatch?.[1] || (task.mediaId.startsWith('yt-') ? task.mediaId.slice(3) : '');
+          const resolved = await resolveYoutubeSmart(ytId, task.title, task.artist);
+          const candidate =
+            task.mode === 'video'
+              ? resolved.videoUrl || resolved.audioUrl || resolved.alternatives[0]?.videoStreamUrl || resolved.alternatives[0]?.audioStreamUrl || ''
+              : resolved.audioUrl || resolved.alternatives[0]?.audioStreamUrl || resolved.alternatives[0]?.videoStreamUrl || '';
+          if (candidate) {
+            rawSource = candidate;
+          } else {
+            throw new Error('No se encontró un enlace descargable disponible para este título. Prueba buscarlo en Estudio 320k o Audius.');
+          }
+        }
+
+        // Inside standalone Android APK: use native MediaStore streaming downloader
+        // (supports MP3/M4A/Opus/MP4/HLS of ANY size with REAL live progress events + offline localUri!)
+        if (!useBackend && hasNativeDownloader() && /^https?:\/\//i.test(rawSource)) {
           const guessMime =
             task.mode === 'video'
               ? 'video/mp4'
               : rawSource.includes('.mp3')
                 ? 'audio/mpeg'
                 : 'audio/mp4';
-          const nativePath = await nativeDownloadFile({
+          const result = await nativeDownloadFile({
+            taskId: task.id,
             url: rawSource,
             filename: task.filename,
             title: task.title,
@@ -847,68 +1116,8 @@ export default function App() {
             mode: task.mode,
             mimeType: guessMime,
           });
-          if (nativePath) {
-            setTracks((prev) => {
-              const exists = prev.some((tr) => tr.id === task.mediaId);
-              if (exists) {
-                return prev.map((tr) =>
-                  tr.id === task.mediaId
-                    ? {
-                        ...tr,
-                        isDownloaded: true,
-                        isFullTrack: true,
-                        sourceUrl: rawSource,
-                        audioUrl: tr.audioUrl || rawSource,
-                        videoUrl: task.mode === 'video' ? rawSource : tr.videoUrl,
-                        hasVideo: tr.hasVideo || task.mode === 'video',
-                      }
-                    : tr
-                );
-              }
-              return [
-                {
-                  id: task.mediaId,
-                  title: task.title,
-                  artist: task.artist,
-                  album: 'Descargas',
-                  year: new Date().getFullYear(),
-                  duration: 0,
-                  genre: task.mode === 'video' ? 'Video descargado' : 'Audio descargado',
-                  coverUrl: task.coverUrl,
-                  accentColor: '#1DB954',
-                  audioUrl: rawSource,
-                  videoUrl: task.mode === 'video' ? rawSource : undefined,
-                  hasVideo: task.mode === 'video',
-                  format: `${task.formatLabel} ${task.qualityLabel}`,
-                  isDownloaded: true,
-                  isFullTrack: true,
-                  sourceUrl: rawSource,
-                  addedAt: Date.now(),
-                },
-                ...prev,
-              ];
-            });
-            setDownloadTasks((prev) =>
-              prev.map((t) =>
-                t.id === task.id
-                  ? {
-                      ...t,
-                      status: 'completed',
-                      progress: 100,
-                    }
-                  : t
-              )
-            );
-            setNotifications((prev) => [
-              {
-                id: `dl-${Date.now()}`,
-                title: 'Descarga iniciada en Android',
-                detail: `${task.title} se está guardando completa en ${nativePath}. Revisa la barra de notificaciones.`,
-                timestamp: Date.now(),
-                read: false,
-              },
-              ...prev,
-            ]);
+          if (result?.started) {
+            // Live progress, completion, localUri saving, and notifications are handled by onNativeDownloadProgress!
             return;
           }
         }
@@ -1156,6 +1365,7 @@ export default function App() {
 
   const handlePauseTask = useCallback((id: string) => {
     abortControllersRef.current.get(id)?.abort();
+    nativeCancelDownload(id);
     setDownloadTasks((prev) => prev.map((t) => (t.id === id ? { ...t, status: 'paused' } : t)));
   }, []);
 
@@ -1169,6 +1379,7 @@ export default function App() {
 
   const handleCancelTask = useCallback((id: string) => {
     abortControllersRef.current.get(id)?.abort();
+    nativeCancelDownload(id);
     setDownloadTasks((prev) => prev.filter((t) => t.id !== id));
   }, []);
 

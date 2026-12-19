@@ -78,6 +78,7 @@ jobs:
               '<uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />',
               '<uses-permission android:name="android.permission.POST_NOTIFICATIONS" />',
               '<uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />',
+              '<uses-permission android:name="android.permission.RECORD_AUDIO" />',
               '<uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />',
               '<uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />',
               '<uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />',
@@ -106,6 +107,7 @@ jobs:
           features = [
               '<uses-feature android:name="android.hardware.touchscreen" android:required="false" />',
               '<uses-feature android:name="android.hardware.wifi" android:required="false" />',
+              '<uses-feature android:name="android.hardware.microphone" android:required="false" />',
               '<uses-feature android:name="android.hardware.screen.portrait" android:required="false" />',
           ]
           missing_feat = [ft for ft in features if ft.split('"')[1] not in xml]
@@ -132,6 +134,7 @@ jobs:
                   '            android:name=".SonoraMediaService"\n'
                   '            android:enabled="true"\n'
                   '            android:exported="false"\n'
+                  '            android:stopWithTask="false"\n'
                   '            android:foregroundServiceType="mediaPlayback">\n'
                   '            <intent-filter>\n'
                   '                <action android:name="android.intent.action.MEDIA_BUTTON" />\n'
@@ -217,6 +220,7 @@ jobs:
               private MediaPlayer mediaPlayer;
               private boolean playerPrepared = false;
               private boolean nativeAudioActive = false;
+              private boolean isForeground = false;
               private long pendingSeekMs = 0L;
 
               private AudioManager audioManager;
@@ -263,43 +267,46 @@ jobs:
               @Override
               public void onCreate() {
                   super.onCreate();
-                  createNotificationChannel();
-                  audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+                  try {
+                      createNotificationChannel();
+                      audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
 
-                  mediaSession = new MediaSessionCompat(this, "SonoraMediaSession");
-                  mediaSession.setCallback(new MediaSessionCompat.Callback() {
-                      @Override
-                      public void onPlay() {
-                          handleResume();
-                      }
+                      mediaSession = new MediaSessionCompat(this, "SonoraMediaSession");
+                      mediaSession.setCallback(new MediaSessionCompat.Callback() {
+                          @Override
+                          public void onPlay() {
+                              handleResume();
+                          }
 
-                      @Override
-                      public void onPause() {
-                          handlePause();
-                      }
+                          @Override
+                          public void onPause() {
+                              handlePause();
+                          }
 
-                      @Override
-                      public void onSkipToNext() {
-                          handleNext();
-                      }
+                          @Override
+                          public void onSkipToNext() {
+                              handleNext();
+                          }
 
-                      @Override
-                      public void onSkipToPrevious() {
-                          handlePrev();
-                      }
+                          @Override
+                          public void onSkipToPrevious() {
+                              handlePrev();
+                          }
 
-                      @Override
-                      public void onSeekTo(long pos) {
-                          handleSeek(pos);
-                      }
+                          @Override
+                          public void onSeekTo(long pos) {
+                              handleSeek(pos);
+                          }
 
-                      @Override
-                      public void onStop() {
-                          SonoraNativePlugin.emitMediaAction("close", -1L, curTrackId);
-                          stopPlaybackService();
-                      }
-                  });
-                  mediaSession.setActive(true);
+                          @Override
+                          public void onStop() {
+                              SonoraNativePlugin.emitMediaAction("close", -1L, curTrackId);
+                              stopPlaybackService();
+                          }
+                      });
+                      mediaSession.setActive(true);
+                  } catch (Throwable ignored) {
+                  }
 
                   try {
                       PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
@@ -315,14 +322,15 @@ jobs:
                           wifiLock = wm.createWifiLock(mode, "Sonora::WifiLock");
                           wifiLock.setReferenceCounted(false);
                       }
-                  } catch (Exception ignored) {
+                  } catch (Throwable ignored) {
                   }
               }
 
               @Override
               public int onStartCommand(Intent intent, int flags, int startId) {
-                  if (intent == null || intent.getAction() == null) return START_NOT_STICKY;
-                  String action = intent.getAction();
+                  try {
+                      if (intent == null || intent.getAction() == null) return START_NOT_STICKY;
+                      String action = intent.getAction();
 
                   if (ACTION_PLAY_URL.equals(action)) {
                       curTrackId = safeStr(intent.getStringExtra("trackId"), curTrackId);
@@ -384,6 +392,7 @@ jobs:
                       SonoraNativePlugin.emitMediaAction("close", -1L, curTrackId);
                       stopPlaybackService();
                   }
+                  } catch (Throwable ignored) {}
                   return START_NOT_STICKY;
               }
 
@@ -735,6 +744,7 @@ jobs:
                           .setCancelButtonIntent(closePi));
 
                   if (curArtwork != null) nb.setLargeIcon(curArtwork);
+                  if (mediaSession == null) return;
                   Notification notif = nb.build();
                   try {
                       if (curPlaying) {
@@ -743,15 +753,21 @@ jobs:
                           } else {
                               startForeground(NOTIF_ID, notif);
                           }
+                          isForeground = true;
                       } else {
                           NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
                           if (nm != null) nm.notify(NOTIF_ID, notif);
-                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) stopForeground(STOP_FOREGROUND_DETACH);
-                          else stopForeground(false);
+                          if (isForeground) {
+                              if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) stopForeground(STOP_FOREGROUND_DETACH);
+                              else stopForeground(false);
+                              isForeground = false;
+                          }
                       }
-                  } catch (Exception ignored) {
-                      NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
-                      if (nm != null) nm.notify(NOTIF_ID, notif);
+                  } catch (Throwable ignored) {
+                      try {
+                          NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+                          if (nm != null) nm.notify(NOTIF_ID, notif);
+                      } catch (Throwable ignored2) {}
                   }
               }
 
@@ -767,11 +783,14 @@ jobs:
                   releaseMediaPlayer();
                   manageLocks(false);
                   try {
-                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) stopForeground(STOP_FOREGROUND_REMOVE);
-                      else stopForeground(true);
+                      if (isForeground) {
+                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) stopForeground(STOP_FOREGROUND_REMOVE);
+                          else stopForeground(true);
+                          isForeground = false;
+                      }
                       NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
                       if (nm != null) nm.cancel(NOTIF_ID);
-                  } catch (Exception ignored) {}
+                  } catch (Throwable ignored) {}
                   stopSelf();
               }
 
@@ -864,30 +883,60 @@ jobs:
 
               @Override
               public void load() {
-                  super.load();
-                  instance = this;
+                  try {
+                      super.load();
+                      instance = this;
+                  } catch (Throwable ignored) {}
               }
 
               public static void emitMediaAction(String action, long positionMs, String trackId) {
-                  if (instance == null) return;
-                  JSObject data = new JSObject();
-                  data.put("action", action);
-                  if (positionMs >= 0L) data.put("positionMs", positionMs);
-                  if (trackId != null) data.put("trackId", trackId);
-                  instance.notifyListeners("mediaAction", data);
+                  try {
+                      if (instance == null || instance.getBridge() == null) return;
+                      JSObject data = new JSObject();
+                      data.put("action", action);
+                      if (positionMs >= 0L) data.put("positionMs", positionMs);
+                      if (trackId != null) data.put("trackId", trackId);
+                      instance.notifyListeners("mediaAction", data);
+                  } catch (Throwable ignored) {}
               }
 
               public static void emitPlaybackTick(String trackId, long posMs, long durMs, boolean playing, boolean fav, boolean ended, String error) {
-                  if (instance == null) return;
-                  JSObject data = new JSObject();
-                  data.put("trackId", trackId);
-                  data.put("positionMs", posMs);
-                  data.put("durationMs", durMs);
-                  data.put("isPlaying", playing);
-                  data.put("isFavorite", fav);
-                  data.put("ended", ended);
-                  if (error != null) data.put("error", error);
-                  instance.notifyListeners("playbackTick", data);
+                  try {
+                      if (instance == null || instance.getBridge() == null) return;
+                      JSObject data = new JSObject();
+                      data.put("trackId", trackId);
+                      data.put("positionMs", posMs);
+                      data.put("durationMs", durMs);
+                      data.put("isPlaying", playing);
+                      data.put("isFavorite", fav);
+                      data.put("ended", ended);
+                      if (error != null) data.put("error", error);
+                      instance.notifyListeners("playbackTick", data);
+                  } catch (Throwable ignored) {}
+              }
+
+              @PluginMethod
+              public void requestAudioPermission(PluginCall call) {
+                  JSObject res = new JSObject();
+                  try {
+                      if (getActivity() != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                          if (androidx.core.content.ContextCompat.checkSelfPermission(getContext(), android.Manifest.permission.RECORD_AUDIO)
+                              != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                              androidx.core.app.ActivityCompat.requestPermissions(
+                                  getActivity(),
+                                  new String[] { android.Manifest.permission.RECORD_AUDIO },
+                                  1002
+                              );
+                              res.put("granted", false);
+                              call.resolve(res);
+                              return;
+                          }
+                      }
+                      res.put("granted", true);
+                  } catch (Throwable ignored) {
+                      res.put("granted", false);
+                  }
+                  call.resolve(res);
               }
 
               private void emitDownloadProgress(String taskId, String status, long downloaded, long total, double pct, double speed, String localUri, String displayPath, String error) {
@@ -1064,6 +1113,7 @@ jobs:
                   final String rawFilename = call.getString("filename", "sonora_media.mp3");
                   final String mode = call.getString("mode", "audio");
                   final String mimeType = call.getString("mimeType", "video".equals(mode) ? "video/mp4" : "audio/mpeg");
+                  final String userAgent = call.getString("userAgent", "");
 
                   if (urlStr == null || urlStr.isEmpty()) {
                       JSObject err = new JSObject();
@@ -1082,22 +1132,33 @@ jobs:
                   started.put("path", ("video".equals(mode) ? "Movies/Sonora/" : "Music/Sonora/") + safeName);
                   call.resolve(started);
 
-                  executor.execute(() -> runDirectDownload(taskId, urlStr, safeName, mode, mimeType, canceled));
+                  executor.execute(() -> runDirectDownload(taskId, urlStr, safeName, mode, mimeType, userAgent, canceled));
               }
 
-              private HttpURLConnection openFollowingRedirects(String initialUrl, int maxHops) throws Exception {
+              private String pickUserAgent(String url, String preferredUa) {
+                  if (preferredUa != null && !preferredUa.trim().isEmpty()) return preferredUa.trim();
+                  if (url != null && url.contains("googlevideo.com")) {
+                      return "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
+                  }
+                  return "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/124.0.0.0 Mobile Safari/537.36";
+              }
+
+              private HttpURLConnection openFollowingRedirects(String initialUrl, int maxHops, String preferredUa, long rangeStart, long rangeEnd) throws Exception {
                   String current = initialUrl;
                   for (int hop = 0; hop < maxHops; hop++) {
                       HttpURLConnection conn = (HttpURLConnection) new URL(current).openConnection();
                       conn.setInstanceFollowRedirects(false);
                       conn.setConnectTimeout(15000);
-                      conn.setReadTimeout(30000);
-                      if (current.contains("googlevideo.com")) {
-                          conn.setRequestProperty("User-Agent", "com.google.android.youtube/19.45.4 (Linux; U; Android 14)");
-                      } else {
-                          conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/124.0.0.0 Mobile Safari/537.36");
-                      }
+                      conn.setReadTimeout(45000);
+                      conn.setRequestProperty("User-Agent", pickUserAgent(current, preferredUa));
                       conn.setRequestProperty("Accept", "*/*");
+                      conn.setRequestProperty("Accept-Encoding", "identity");
+                      if (rangeStart >= 0) {
+                          String rangeVal = rangeEnd >= rangeStart
+                              ? "bytes=" + rangeStart + "-" + rangeEnd
+                              : "bytes=" + rangeStart + "-";
+                          conn.setRequestProperty("Range", rangeVal);
+                      }
                       conn.connect();
                       int code = conn.getResponseCode();
                       if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
@@ -1116,7 +1177,35 @@ jobs:
                   throw new Exception("Demasiadas redirecciones");
               }
 
-              private void runDirectDownload(String taskId, String urlStr, String safeName, String mode, String mimeType, AtomicBoolean canceled) {
+              private long parseContentLengthFromUrl(String urlStr) {
+                  try {
+                      int idx = urlStr.indexOf("clen=");
+                      if (idx < 0) return 0L;
+                      int start = idx + 5;
+                      int end = urlStr.indexOf('&', start);
+                      String val = end > start ? urlStr.substring(start, end) : urlStr.substring(start);
+                      long parsed = Long.parseLong(val.trim());
+                      return parsed > 0 ? parsed : 0L;
+                  } catch (Exception ignored) {
+                      return 0L;
+                  }
+              }
+
+              private long parseTotalFromContentRange(String contentRange) {
+                  if (contentRange == null) return 0L;
+                  try {
+                      int slash = contentRange.lastIndexOf('/');
+                      if (slash < 0) return 0L;
+                      String totalStr = contentRange.substring(slash + 1).trim();
+                      if ("*".equals(totalStr)) return 0L;
+                      long val = Long.parseLong(totalStr);
+                      return val > 0 ? val : 0L;
+                  } catch (Exception ignored) {
+                      return 0L;
+                  }
+              }
+
+              private void runDirectDownload(String taskId, String urlStr, String safeName, String mode, String mimeType, String preferredUa, AtomicBoolean canceled) {
                   Context ctx = getContext();
                   if (ctx == null) {
                       emitDownloadProgress(taskId, "error", 0, 0, 0, 0, null, null, "Contexto no disponible");
@@ -1192,60 +1281,158 @@ jobs:
                       }
 
                       long downloaded = 0L;
-                      long totalBytes = 0L;
+                      long totalBytes = parseContentLengthFromUrl(urlStr);
                       long startMs = System.currentTimeMillis();
                       long lastEmitMs = 0L;
+                      boolean isHls = urlStr.toLowerCase().contains(".m3u8");
+                      boolean isGoogleVideo = urlStr.contains("googlevideo.com");
 
-                      if (urlStr.toLowerCase().contains(".m3u8")) {
-                          // Basic HLS segment downloader so .m3u8 links also save offline!
-                          List<String> segUrls = resolveHlsSegments(urlStr);
+                      if (isHls) {
+                          // Full HLS downloader: picks highest bandwidth variant + init segment (#EXT-X-MAP) + all media segments!
+                          List<String> segUrls = resolveHlsSegments(urlStr, preferredUa, 0);
                           if (segUrls.isEmpty()) throw new Exception("No se encontraron segmentos HLS");
                           int idx = 0;
                           for (String seg : segUrls) {
                               if (canceled.get()) throw new Exception("CANCELED");
-                              HttpURLConnection sc = openFollowingRedirects(seg, 6);
-                              try (InputStream is = new BufferedInputStream(sc.getInputStream())) {
-                                  byte[] buf = new byte[32768];
-                                  int n;
-                                  while ((n = is.read(buf)) != -1) {
-                                      if (canceled.get()) throw new Exception("CANCELED");
-                                      out.write(buf, 0, n);
-                                      downloaded += n;
+                              int segTries = 0;
+                              boolean segOk = false;
+                              Exception lastSegErr = null;
+                              while (segTries < 3 && !segOk) {
+                                  segTries++;
+                                  HttpURLConnection sc = null;
+                                  try {
+                                      sc = openFollowingRedirects(seg, 6, preferredUa, -1, -1);
+                                      try (InputStream is = new BufferedInputStream(sc.getInputStream())) {
+                                          byte[] buf = new byte[32768];
+                                          int n;
+                                          while ((n = is.read(buf)) != -1) {
+                                              if (canceled.get()) throw new Exception("CANCELED");
+                                              out.write(buf, 0, n);
+                                              downloaded += n;
+                                          }
+                                      }
+                                      segOk = true;
+                                  } catch (Exception se) {
+                                      if ("CANCELED".equals(se.getMessage())) throw se;
+                                      lastSegErr = se;
+                                  } finally {
+                                      if (sc != null) try { sc.disconnect(); } catch (Exception ignored) {}
                                   }
-                              } finally {
-                                  sc.disconnect();
                               }
+                              if (!segOk && lastSegErr != null) throw lastSegErr;
                               idx++;
-                              double pct = (idx * 100.0) / segUrls.size();
-                              double elapsed = Math.max(0.2, (System.currentTimeMillis() - startMs) / 1000.0);
-                              emitDownloadProgress(taskId, "downloading", downloaded, downloaded, Math.min(99, pct), downloaded / elapsed, null, displayPath, null);
+                              long now = System.currentTimeMillis();
+                              if (now - lastEmitMs >= 250 || idx == segUrls.size()) {
+                                  lastEmitMs = now;
+                                  double pct = (idx * 100.0) / segUrls.size();
+                                  double elapsed = Math.max(0.2, (now - startMs) / 1000.0);
+                                  emitDownloadProgress(taskId, "downloading", downloaded, downloaded, Math.min(99, pct), downloaded / elapsed, null, displayPath, null);
+                              }
                           }
                           totalBytes = downloaded;
-                      } else {
-                          HttpURLConnection conn = openFollowingRedirects(urlStr, 8);
-                          totalBytes = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N
-                              ? conn.getContentLengthLong()
-                              : conn.getContentLength();
-                          if (totalBytes < 0) totalBytes = 0;
-
-                          try (InputStream is = new BufferedInputStream(conn.getInputStream())) {
-                              byte[] buf = new byte[65536];
-                              int n;
-                              while ((n = is.read(buf)) != -1) {
-                                  if (canceled.get()) throw new Exception("CANCELED");
-                                  out.write(buf, 0, n);
-                                  downloaded += n;
-                                  long now = System.currentTimeMillis();
-                                  if (now - lastEmitMs >= 300) {
-                                      lastEmitMs = now;
-                                      double elapsed = Math.max(0.2, (now - startMs) / 1000.0);
-                                      double speed = downloaded / elapsed;
-                                      double pct = totalBytes > 0 ? Math.min(99, (downloaded * 100.0) / totalBytes) : 50;
-                                      emitDownloadProgress(taskId, "downloading", downloaded, totalBytes, pct, speed, null, displayPath, null);
+                      } else if (isGoogleVideo && totalBytes > 0) {
+                          // Chunked Range download (2 MB blocks) bypasses YouTube throttling & early EOF truncation!
+                          final long CHUNK = 2L * 1024L * 1024L;
+                          while (downloaded < totalBytes) {
+                              if (canceled.get()) throw new Exception("CANCELED");
+                              long end = Math.min(downloaded + CHUNK - 1, totalBytes - 1);
+                              int tries = 0;
+                              boolean chunkDone = false;
+                              Exception lastErr = null;
+                              while (tries < 5 && !chunkDone) {
+                                  tries++;
+                                  long chunkStartPos = downloaded;
+                                  HttpURLConnection conn = null;
+                                  try {
+                                      conn = openFollowingRedirects(urlStr, 8, preferredUa, chunkStartPos, end);
+                                      long crTotal = parseTotalFromContentRange(conn.getHeaderField("Content-Range"));
+                                      if (crTotal > 0) totalBytes = crTotal;
+                                      try (InputStream is = new BufferedInputStream(conn.getInputStream())) {
+                                          byte[] buf = new byte[65536];
+                                          int n;
+                                          while ((n = is.read(buf)) != -1) {
+                                              if (canceled.get()) throw new Exception("CANCELED");
+                                              out.write(buf, 0, n);
+                                              downloaded += n;
+                                              long now = System.currentTimeMillis();
+                                              if (now - lastEmitMs >= 250) {
+                                                  lastEmitMs = now;
+                                                  double elapsed = Math.max(0.2, (now - startMs) / 1000.0);
+                                                  double pct = totalBytes > 0 ? Math.min(99, (downloaded * 100.0) / totalBytes) : 50;
+                                                  emitDownloadProgress(taskId, "downloading", downloaded, totalBytes, pct, downloaded / elapsed, null, displayPath, null);
+                                              }
+                                          }
+                                      }
+                                      if (downloaded >= end + 1 || downloaded >= totalBytes) {
+                                          chunkDone = true;
+                                      }
+                                  } catch (Exception ce) {
+                                      if ("CANCELED".equals(ce.getMessage())) throw ce;
+                                      lastErr = ce;
+                                      try { Thread.sleep(350L * tries); } catch (InterruptedException ignored) {}
+                                  } finally {
+                                      if (conn != null) try { conn.disconnect(); } catch (Exception ignored) {}
                                   }
                               }
-                          } finally {
-                              conn.disconnect();
+                              if (!chunkDone) {
+                                  if (lastErr != null) throw lastErr;
+                                  break;
+                              }
+                          }
+                          if (totalBytes <= 0) totalBytes = downloaded;
+                      } else {
+                          // Direct stream with automatic Range resume retry if connection drops early
+                          int resumeAttempts = 0;
+                          while (true) {
+                              if (canceled.get()) throw new Exception("CANCELED");
+                              HttpURLConnection conn = null;
+                              boolean serverIgnoredRange = false;
+                              try {
+                                  long reqStart = downloaded > 0 ? downloaded : -1;
+                                  conn = openFollowingRedirects(urlStr, 8, preferredUa, reqStart, -1);
+                                  int code = conn.getResponseCode();
+                                  if (downloaded > 0 && code == 200) {
+                                      // Server does not support Range resume — stop without duplicating bytes
+                                      serverIgnoredRange = true;
+                                  } else {
+                                      long crTotal = parseTotalFromContentRange(conn.getHeaderField("Content-Range"));
+                                      long cl = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N
+                                          ? conn.getContentLengthLong()
+                                          : conn.getContentLength();
+                                      if (crTotal > 0) totalBytes = crTotal;
+                                      else if (downloaded == 0 && cl > 0) totalBytes = cl;
+
+                                      try (InputStream is = new BufferedInputStream(conn.getInputStream())) {
+                                          byte[] buf = new byte[65536];
+                                          int n;
+                                          while ((n = is.read(buf)) != -1) {
+                                              if (canceled.get()) throw new Exception("CANCELED");
+                                              out.write(buf, 0, n);
+                                              downloaded += n;
+                                              long now = System.currentTimeMillis();
+                                              if (now - lastEmitMs >= 250) {
+                                                  lastEmitMs = now;
+                                                  double elapsed = Math.max(0.2, (now - startMs) / 1000.0);
+                                                  double pct = totalBytes > 0 ? Math.min(99, (downloaded * 100.0) / totalBytes) : 50;
+                                                  emitDownloadProgress(taskId, "downloading", downloaded, totalBytes, pct, downloaded / elapsed, null, displayPath, null);
+                                              }
+                                          }
+                                      }
+                                  }
+                              } catch (Exception netErr) {
+                                  if ("CANCELED".equals(netErr.getMessage())) throw netErr;
+                                  if (downloaded == 0 || resumeAttempts >= 5) throw netErr;
+                                  resumeAttempts++;
+                                  try { Thread.sleep(500L * resumeAttempts); } catch (InterruptedException ignored) {}
+                                  continue;
+                              } finally {
+                                  if (conn != null) try { conn.disconnect(); } catch (Exception ignored) {}
+                              }
+                              if (serverIgnoredRange || totalBytes <= 0 || downloaded >= totalBytes || resumeAttempts >= 5) {
+                                  break;
+                              }
+                              resumeAttempts++;
+                              try { Thread.sleep(400L * resumeAttempts); } catch (InterruptedException ignored) {}
                           }
                           if (totalBytes <= 0) totalBytes = downloaded;
                       }
@@ -1290,30 +1477,201 @@ jobs:
                   }
               }
 
-              private List<String> resolveHlsSegments(String m3u8Url) throws Exception {
-                  HttpURLConnection conn = openFollowingRedirects(m3u8Url, 6);
-                  List<String> lines = new ArrayList<>();
+              private List<String> resolveHlsSegments(String m3u8Url, String preferredUa, int depth) throws Exception {
+                  if (depth > 4) return new ArrayList<>();
+                  HttpURLConnection conn = openFollowingRedirects(m3u8Url, 6, preferredUa, -1, -1);
+                  List<String> rawLines = new ArrayList<>();
                   try (BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
                       String line;
                       while ((line = br.readLine()) != null) {
                           line = line.trim();
-                          if (!line.isEmpty() && !line.startsWith("#")) lines.add(line);
+                          if (!line.isEmpty()) rawLines.add(line);
                       }
                   } finally {
                       conn.disconnect();
                   }
-                  if (lines.isEmpty()) return lines;
-                  String base = m3u8Url;
-                  String last = lines.get(lines.size() - 1);
-                  if (last.contains(".m3u8")) {
-                      String nested = new URL(new URL(base), last).toString();
-                      return resolveHlsSegments(nested);
+
+                  // Master playlist check: pick variant with highest BANDWIDTH
+                  String bestVariantUrl = null;
+                  long bestBandwidth = -1L;
+                  for (int i = 0; i < rawLines.size(); i++) {
+                      String l = rawLines.get(i);
+                      if (l.startsWith("#EXT-X-STREAM-INF:")) {
+                          long bw = 0L;
+                          int bwIdx = l.indexOf("BANDWIDTH=");
+                          if (bwIdx >= 0) {
+                              int start = bwIdx + 10;
+                              int end = start;
+                              while (end < l.length() && Character.isDigit(l.charAt(end))) end++;
+                              try { bw = Long.parseLong(l.substring(start, end)); } catch (Exception ignored) {}
+                          }
+                          if (i + 1 < rawLines.size() && !rawLines.get(i + 1).startsWith("#")) {
+                              if (bw >= bestBandwidth) {
+                                  bestBandwidth = bw;
+                                  bestVariantUrl = new URL(new URL(m3u8Url), rawLines.get(i + 1)).toString();
+                              }
+                          }
+                      }
                   }
+                  if (bestVariantUrl != null) {
+                      return resolveHlsSegments(bestVariantUrl, preferredUa, depth + 1);
+                  }
+
                   List<String> resolved = new ArrayList<>();
-                  for (String l : lines) {
-                      resolved.add(new URL(new URL(base), l).toString());
+                  for (String l : rawLines) {
+                      if (l.startsWith("#EXT-X-MAP:")) {
+                          int uriKey = l.indexOf("URI=\\"");
+                          if (uriKey >= 0) {
+                              int s = uriKey + 5;
+                              int e = l.indexOf('"', s);
+                              if (e > s) {
+                                  resolved.add(new URL(new URL(m3u8Url), l.substring(s, e)).toString());
+                              }
+                          }
+                      } else if (!l.startsWith("#")) {
+                          if (l.contains(".m3u8")) {
+                              return resolveHlsSegments(new URL(new URL(m3u8Url), l).toString(), preferredUa, depth + 1);
+                          }
+                          resolved.add(new URL(new URL(m3u8Url), l).toString());
+                      }
                   }
                   return resolved;
+              }
+
+              @PluginMethod
+              public void searchYoutube(PluginCall call) {
+                  final String query = call.getString("query", "");
+                  final int limit = Math.min(20, Math.max(1, call.getInt("limit", 12)));
+                  if (query == null || query.trim().isEmpty()) {
+                      JSObject empty = new JSObject();
+                      empty.put("items", new JSArray());
+                      call.resolve(empty);
+                      return;
+                  }
+                  executor.execute(() -> {
+                      try {
+                          JSArray items = queryInnertubeSearch(query.trim(), limit);
+                          JSObject ret = new JSObject();
+                          ret.put("items", items);
+                          call.resolve(ret);
+                      } catch (Exception ignored) {
+                          JSObject empty = new JSObject();
+                          empty.put("items", new JSArray());
+                          call.resolve(empty);
+                      }
+                  });
+              }
+
+              private int parseDurationText(String text) {
+                  if (text == null || text.trim().isEmpty()) return 0;
+                  String[] parts = text.trim().split(":");
+                  int sec = 0;
+                  for (String p : parts) {
+                      try {
+                          sec = sec * 60 + Integer.parseInt(p.trim());
+                      } catch (Exception ignored) {
+                          return 0;
+                      }
+                  }
+                  return sec;
+              }
+
+              private String extractRunsText(JSONObject obj) {
+                  if (obj == null) return "";
+                  String simple = obj.optString("simpleText", "");
+                  if (!simple.isEmpty()) return simple;
+                  JSONArray runs = obj.optJSONArray("runs");
+                  if (runs == null) return "";
+                  StringBuilder sb = new StringBuilder();
+                  for (int i = 0; i < runs.length(); i++) {
+                      JSONObject r = runs.optJSONObject(i);
+                      if (r != null) sb.append(r.optString("text", ""));
+                  }
+                  return sb.toString().trim();
+              }
+
+              private void collectVideoRenderers(Object node, JSArray out, int limit) {
+                  if (node == null || out.length() >= limit) return;
+                  if (node instanceof JSONObject) {
+                      JSONObject o = (JSONObject) node;
+                      JSONObject vr = o.optJSONObject("videoRenderer");
+                      if (vr != null) {
+                          String vid = vr.optString("videoId", "");
+                          if (vid.length() == 11) {
+                              String title = extractRunsText(vr.optJSONObject("title"));
+                              String artist = extractRunsText(vr.optJSONObject("ownerText"));
+                              if (artist.isEmpty()) artist = extractRunsText(vr.optJSONObject("shortBylineText"));
+                              int dur = parseDurationText(extractRunsText(vr.optJSONObject("lengthText")));
+                              if (!title.isEmpty()) {
+                                  JSObject item = new JSObject();
+                                  item.put("videoId", vid);
+                                  item.put("title", title);
+                                  item.put("artist", artist.isEmpty() ? "YouTube" : artist);
+                                  item.put("duration", dur);
+                                  item.put("coverUrl", "https://i.ytimg.com/vi/" + vid + "/hqdefault.jpg");
+                                  out.put(item);
+                              }
+                          }
+                          return;
+                      }
+                      JSONArray names = o.names();
+                      if (names != null) {
+                          for (int i = 0; i < names.length() && out.length() < limit; i++) {
+                              String key = names.optString(i);
+                              collectVideoRenderers(o.opt(key), out, limit);
+                          }
+                      }
+                  } else if (node instanceof JSONArray) {
+                      JSONArray arr = (JSONArray) node;
+                      for (int i = 0; i < arr.length() && out.length() < limit; i++) {
+                          collectVideoRenderers(arr.opt(i), out, limit);
+                      }
+                  }
+              }
+
+              private JSArray queryInnertubeSearch(String query, int limit) throws Exception {
+                  URL url = new URL("https://www.youtube.com/youtubei/v1/search?prettyPrint=false");
+                  HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+                  conn.setRequestMethod("POST");
+                  conn.setConnectTimeout(9000);
+                  conn.setReadTimeout(12000);
+                  conn.setDoOutput(true);
+                  conn.setRequestProperty("Content-Type", "application/json");
+                  conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/128.0.0.0 Safari/537.36");
+
+                  JSONObject client = new JSONObject();
+                  client.put("clientName", "WEB");
+                  client.put("clientVersion", "2.20241114.01.00");
+                  client.put("hl", "es");
+                  client.put("gl", "MX");
+
+                  JSONObject ctx = new JSONObject();
+                  ctx.put("client", client);
+
+                  JSONObject body = new JSONObject();
+                  body.put("context", ctx);
+                  body.put("query", query);
+                  body.put("params", "EgIQAQ%3D%3D");
+
+                  try (OutputStream os = conn.getOutputStream()) {
+                      os.write(body.toString().getBytes(StandardCharsets.UTF_8));
+                  }
+
+                  JSArray results = new JSArray();
+                  try {
+                      if (conn.getResponseCode() < 200 || conn.getResponseCode() >= 300) return results;
+                      StringBuilder sb = new StringBuilder();
+                      try (InputStream is = conn.getInputStream();
+                           BufferedReader br = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8))) {
+                          String line;
+                          while ((line = br.readLine()) != null) sb.append(line);
+                      }
+                      JSONObject json = new JSONObject(sb.toString());
+                      collectVideoRenderers(json.optJSONObject("contents"), results, limit);
+                      return results;
+                  } finally {
+                      try { conn.disconnect(); } catch (Exception ignored) {}
+                  }
               }
 
               @PluginMethod
@@ -1322,31 +1680,62 @@ jobs:
                   if (videoId == null || videoId.isEmpty()) { call.reject("videoId vacío"); return; }
                   executor.execute(() -> {
                       String[][] clients = new String[][] {
-                          { "ANDROID_VR", "1.60.19", "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip", "28" },
-                          { "IOS", "19.29.1", "com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X)", "5" },
-                          { "ANDROID_MUSIC", "7.21.50", "com.google.android.apps.youtube.music/7.21.50 (Linux; U; Android 14)", "21" },
-                          { "ANDROID", "19.45.4", "com.google.android.youtube/19.45.4 (Linux; U; Android 14)", "3" },
-                          { "TVHTML5_SIMPLY_EMBEDDED_PLAYER", "2.0", "Mozilla/5.0 (SMART-TV; Linux; Tizen 6.0) AppleWebKit/538.1", "85" },
-                          { "ANDROID_TESTSUITE", "1.9", "com.google.android.youtube/1.9", "30" }
+                          { "ANDROID_VR", "1.60.19", "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip", "28", "Android", "12L" },
+                          { "IOS", "19.29.1", "com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X)", "5", "iOS", "17.5.1.21F90" },
+                          { "ANDROID_MUSIC", "7.21.50", "com.google.android.apps.youtube.music/7.21.50 (Linux; U; Android 14)", "21", "Android", "14" },
+                          { "MWEB", "2.20241114.01.00", "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1", "2", "iOS", "17.5" },
+                          { "ANDROID", "19.45.4", "com.google.android.youtube/19.45.4 (Linux; U; Android 14)", "3", "Android", "14" },
+                          { "TVHTML5_SIMPLY_EMBEDDED_PLAYER", "2.0", "Mozilla/5.0 (SMART-TV; Linux; Tizen 6.0) AppleWebKit/538.1", "85", "Tizen", "6.0" },
+                          { "ANDROID_TESTSUITE", "1.9", "com.google.android.youtube/1.9", "30", "Android", "13" }
                       };
+                      String fallbackAudio = "";
+                      String fallbackVideo = "";
+                      String fallbackTitle = "";
+                      int fallbackDur = 0;
+                      String fallbackUa = "";
+
                       for (String[] c : clients) {
                           try {
-                              JSONObject res = queryInnertubePlayer(videoId, c[0], c[1], c[2], c[3]);
+                              JSONObject res = queryInnertubePlayer(videoId, c[0], c[1], c[2], c[3], c[4], c[5]);
                               if (res != null) {
                                   String audioUrl = res.optString("audioUrl", "");
                                   String videoUrl = res.optString("videoUrl", "");
-                                  if (!audioUrl.isEmpty() || !videoUrl.isEmpty()) {
+                                  if (!audioUrl.isEmpty() && !videoUrl.isEmpty()) {
                                       JSObject ret = new JSObject();
                                       ret.put("directYoutube", true);
-                                      if (!audioUrl.isEmpty()) ret.put("audioUrl", audioUrl);
-                                      if (!videoUrl.isEmpty()) ret.put("videoUrl", videoUrl);
+                                      ret.put("audioUrl", audioUrl);
+                                      ret.put("videoUrl", videoUrl);
                                       ret.put("title", res.optString("title", ""));
                                       ret.put("duration", res.optInt("duration", 0));
+                                      ret.put("userAgent", c[2]);
                                       call.resolve(ret);
                                       return;
                                   }
+                                  if (fallbackAudio.isEmpty() && !audioUrl.isEmpty()) {
+                                      fallbackAudio = audioUrl;
+                                      fallbackUa = c[2];
+                                      fallbackTitle = res.optString("title", "");
+                                      fallbackDur = res.optInt("duration", 0);
+                                  }
+                                  if (fallbackVideo.isEmpty() && !videoUrl.isEmpty()) {
+                                      fallbackVideo = videoUrl;
+                                      if (fallbackUa.isEmpty()) fallbackUa = c[2];
+                                      if (fallbackTitle.isEmpty()) fallbackTitle = res.optString("title", "");
+                                      if (fallbackDur == 0) fallbackDur = res.optInt("duration", 0);
+                                  }
                               }
                           } catch (Exception ignored) {}
+                      }
+                      if (!fallbackAudio.isEmpty() || !fallbackVideo.isEmpty()) {
+                          JSObject ret = new JSObject();
+                          ret.put("directYoutube", true);
+                          if (!fallbackAudio.isEmpty()) ret.put("audioUrl", fallbackAudio);
+                          if (!fallbackVideo.isEmpty()) ret.put("videoUrl", fallbackVideo);
+                          ret.put("title", fallbackTitle);
+                          ret.put("duration", fallbackDur);
+                          ret.put("userAgent", fallbackUa);
+                          call.resolve(ret);
+                          return;
                       }
                       JSObject empty = new JSObject();
                       empty.put("directYoutube", false);
@@ -1354,12 +1743,12 @@ jobs:
                   });
               }
 
-              private JSONObject queryInnertubePlayer(String videoId, String clientName, String clientVersion, String userAgent, String xClientId) throws Exception {
+              private JSONObject queryInnertubePlayer(String videoId, String clientName, String clientVersion, String userAgent, String xClientId, String osName, String osVersion) throws Exception {
                   URL url = new URL("https://www.youtube.com/youtubei/v1/player?prettyPrint=false");
                   HttpURLConnection conn = (HttpURLConnection) url.openConnection();
                   conn.setRequestMethod("POST");
-                  conn.setConnectTimeout(8000);
-                  conn.setReadTimeout(10000);
+                  conn.setConnectTimeout(9000);
+                  conn.setReadTimeout(12000);
                   conn.setDoOutput(true);
                   conn.setRequestProperty("Content-Type", "application/json");
                   conn.setRequestProperty("User-Agent", userAgent);
@@ -1371,6 +1760,11 @@ jobs:
                   client.put("clientVersion", clientVersion);
                   client.put("hl", "es");
                   client.put("gl", "MX");
+                  if (osName != null && !osName.isEmpty()) client.put("osName", osName);
+                  if (osVersion != null && !osVersion.isEmpty()) client.put("osVersion", osVersion);
+                  if ("ANDROID".equals(clientName) || "ANDROID_MUSIC".equals(clientName) || "ANDROID_VR".equals(clientName)) {
+                      client.put("androidSdkVersion", "ANDROID_VR".equals(clientName) ? 32 : 34);
+                  }
 
                   JSONObject ctx = new JSONObject();
                   ctx.put("client", client);
@@ -1385,9 +1779,8 @@ jobs:
                       os.write(body.toString().getBytes(StandardCharsets.UTF_8));
                   }
 
-                  int code;
                   try {
-                      code = conn.getResponseCode();
+                      int code = conn.getResponseCode();
                       if (code < 200 || code >= 300) return null;
 
                       StringBuilder sb = new StringBuilder();
@@ -1397,56 +1790,64 @@ jobs:
                           while ((line = br.readLine()) != null) sb.append(line);
                       }
                       JSONObject json = new JSONObject(sb.toString());
-                  JSONObject streaming = json.optJSONObject("streamingData");
-                  if (streaming == null) return null;
+                      JSONObject streaming = json.optJSONObject("streamingData");
+                      if (streaming == null) return null;
 
-                  String bestVideoUrl = "";
-                  int bestVideoHeight = 0;
-                  JSONArray formats = streaming.optJSONArray("formats");
-                  if (formats != null) {
-                      for (int idx = 0; idx < formats.length(); idx++) {
-                          JSONObject f = formats.optJSONObject(idx);
-                          if (f == null) continue;
-                          String u = f.optString("url", "");
-                          String mime = f.optString("mimeType", "");
-                          if (!u.isEmpty() && mime.contains("video/mp4")) {
-                              int h = f.optInt("height", 360);
-                              if (h >= bestVideoHeight) {
-                                  bestVideoHeight = h;
-                                  bestVideoUrl = u;
+                      String bestVideoUrl = "";
+                      int bestVideoHeight = 0;
+                      JSONArray formats = streaming.optJSONArray("formats");
+                      if (formats != null) {
+                          for (int idx = 0; idx < formats.length(); idx++) {
+                              JSONObject f = formats.optJSONObject(idx);
+                              if (f == null) continue;
+                              String u = f.optString("url", "");
+                              String mime = f.optString("mimeType", "");
+                              if (!u.isEmpty() && mime.contains("video/mp4")) {
+                                  int h = f.optInt("height", 360);
+                                  if (h >= bestVideoHeight) {
+                                      bestVideoHeight = h;
+                                      bestVideoUrl = u;
+                                  }
                               }
                           }
                       }
-                  }
 
-                  String bestAudioUrl = "";
-                  int bestBitrate = 0;
-                  JSONArray adaptive = streaming.optJSONArray("adaptiveFormats");
-                  if (adaptive != null) {
-                      for (int idx = 0; idx < adaptive.length(); idx++) {
-                          JSONObject f = adaptive.optJSONObject(idx);
-                          if (f == null) continue;
-                          String u = f.optString("url", "");
-                          String mime = f.optString("mimeType", "");
-                          if (!u.isEmpty() && mime.startsWith("audio/mp4")) {
-                              int br = f.optInt("bitrate", 0);
-                              if (br >= bestBitrate) {
-                                  bestBitrate = br;
-                                  bestAudioUrl = u;
+                      // Prefer HLS manifest if no progressive MP4 or if muxed MP4 is low-res
+                      String hlsManifest = streaming.optString("hlsManifestUrl", "");
+                      if (bestVideoUrl.isEmpty() && !hlsManifest.isEmpty()) {
+                          bestVideoUrl = hlsManifest;
+                      }
+
+                      String bestAudioUrl = "";
+                      int bestBitrate = 0;
+                      JSONArray adaptive = streaming.optJSONArray("adaptiveFormats");
+                      if (adaptive != null) {
+                          for (int idx = 0; idx < adaptive.length(); idx++) {
+                              JSONObject f = adaptive.optJSONObject(idx);
+                              if (f == null) continue;
+                              String u = f.optString("url", "");
+                              String mime = f.optString("mimeType", "");
+                              if (!u.isEmpty() && (mime.startsWith("audio/mp4") || mime.startsWith("audio/webm"))) {
+                                  int br = f.optInt("bitrate", 0);
+                                  // Slightly prefer audio/mp4 (universal M4A compatibility on Android)
+                                  int score = mime.startsWith("audio/mp4") ? br + 50000 : br;
+                                  if (score >= bestBitrate) {
+                                      bestBitrate = score;
+                                      bestAudioUrl = u;
+                                  }
                               }
                           }
                       }
-                  }
-                  if (bestAudioUrl.isEmpty() && !bestVideoUrl.isEmpty()) bestAudioUrl = bestVideoUrl;
+                      if (bestAudioUrl.isEmpty() && !bestVideoUrl.isEmpty()) bestAudioUrl = bestVideoUrl;
 
-                  JSONObject details = json.optJSONObject("videoDetails");
-                  JSONObject out = new JSONObject();
-                  out.put("videoUrl", bestVideoUrl);
-                  out.put("audioUrl", bestAudioUrl);
-                  if (details != null) {
-                      out.put("title", details.optString("title", ""));
-                      out.put("duration", details.optInt("lengthSeconds", 0));
-                  }
+                      JSONObject details = json.optJSONObject("videoDetails");
+                      JSONObject out = new JSONObject();
+                      out.put("videoUrl", bestVideoUrl);
+                      out.put("audioUrl", bestAudioUrl);
+                      if (details != null) {
+                          out.put("title", details.optString("title", ""));
+                          out.put("duration", details.optInt("lengthSeconds", 0));
+                      }
                       return out;
                   } finally {
                       try { conn.disconnect(); } catch (Exception ignored) {}
@@ -1479,10 +1880,18 @@ jobs:
 
               @Override
               protected void onCreate(Bundle savedInstanceState) {
-                  registerPlugin(SonoraNativePlugin.class);
+                  try {
+                      registerPlugin(SonoraNativePlugin.class);
+                  } catch (Throwable ignored) {}
                   super.onCreate(savedInstanceState);
-                  requestSonoraPermissions();
                   configureWebView();
+                  try {
+                      new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> {
+                          if (!isFinishing() && !isDestroyed()) {
+                              requestSonoraPermissions();
+                          }
+                      }, 1200L);
+                  } catch (Throwable ignored) {}
               }
 
               @Override
@@ -1492,7 +1901,14 @@ jobs:
                       if (getBridge() != null && getBridge().getWebView() != null) {
                           getBridge().getWebView().resumeTimers();
                       }
-                  } catch (Exception ignored) {}
+                  } catch (Throwable ignored) {}
+              }
+
+              @Override
+              public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+                  try {
+                      super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+                  } catch (Throwable ignored) {}
               }
 
               private void requestSonoraPermissions() {

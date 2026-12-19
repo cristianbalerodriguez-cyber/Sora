@@ -10,8 +10,16 @@ import dns from 'dns/promises';
 import net from 'net';
 import yts from 'yt-search';
 import { Innertube, UniversalCache } from 'youtubei.js';
+import { GoogleGenAI } from '@google/genai';
 
 dotenv.config();
+
+const geminiAi = process.env.GEMINI_API_KEY
+  ? new GoogleGenAI({
+      apiKey: process.env.GEMINI_API_KEY,
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    })
+  : null;
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -488,55 +496,112 @@ async function searchYoutube(q: string): Promise<MultiSourceResult[]> {
 }
 
 async function searchStudioFull(q: string): Promise<MultiSourceResult[]> {
-  try {
-    const resp = await fetch(
-      `https://jiosaavn-api-privatecvc2.vercel.app/search/songs?query=${encodeURIComponent(q)}&limit=10`,
-      { signal: AbortSignal.timeout(5500) }
-    );
-    if (!resp.ok) return [];
-    const data = (await resp.json()) as {
-      data?: {
-        results?: Array<{
-          id: string;
-          name?: string;
-          duration?: string | number;
-          primaryArtists?: string;
-          album?: { name?: string };
-          image?: Array<{ quality?: string; link?: string }>;
-          downloadUrl?: Array<{ quality?: string; link?: string }>;
-          url?: string;
-        }>;
-      };
-    };
-
-    const items = data.data?.results || [];
-    return items
-      .filter((s) => Array.isArray(s.downloadUrl) && s.downloadUrl.length > 0)
-      .map((s) => {
-        const bestAudio = s.downloadUrl![s.downloadUrl!.length - 1]?.link || '';
-        const bestCover = s.image?.[s.image.length - 1]?.link || '';
-        const dur = Number(s.duration) || 0;
-        const cleanTitle = (s.name || q).replace(/&quot;/g, '"').replace(/&amp;/g, '&');
-        return {
-          id: `studio-${s.id}`,
-          sourceApp: 'Estudio 320k' as const,
-          versionLabel: s.album?.name ? `Álbum · ${s.album.name}` : 'Versión Original Completa',
-          title: cleanTitle,
-          artist: (s.primaryArtists || 'Artista').replace(/&amp;/g, '&'),
-          album: (s.album?.name || 'Estudio 320 kbps').replace(/&amp;/g, '&'),
-          duration: dur,
-          coverUrl: bestCover,
-          hasVideo: false,
-          isFullTrack: true,
-          audioStreamUrl: bestAudio,
-          externalPageUrl: s.url,
-          downloadableDirect: true,
-          maxQualityLabel: 'MP3 / M4A 320 kbps',
+  const results: MultiSourceResult[] = [];
+  const seen = new Set<string>();
+  const pushItem = (item: MultiSourceResult) => {
+    const key = `${item.title.toLowerCase()}-${item.artist.toLowerCase()}`;
+    if (!item.audioStreamUrl || seen.has(key)) return;
+    seen.add(key);
+    results.push(item);
+  };
+  await Promise.all([
+    (async () => {
+      try {
+        const resp = await fetch(
+          `https://jiosaavn-api-privatecvc2.vercel.app/search/songs?query=${encodeURIComponent(q)}&limit=10`,
+          { signal: AbortSignal.timeout(5500) }
+        );
+        if (!resp.ok) return;
+        const data = (await resp.json()) as {
+          data?: {
+            results?: Array<{
+              id: string;
+              name?: string;
+              duration?: string | number;
+              primaryArtists?: string;
+              album?: { name?: string };
+              image?: Array<{ quality?: string; link?: string }>;
+              downloadUrl?: Array<{ quality?: string; link?: string }>;
+              url?: string;
+            }>;
+          };
         };
-      });
-  } catch {
-    return [];
-  }
+        for (const s of data.data?.results || []) {
+          if (!Array.isArray(s.downloadUrl) || s.downloadUrl.length === 0) continue;
+          const bestAudio = s.downloadUrl[s.downloadUrl.length - 1]?.link || '';
+          const bestCover = s.image?.[s.image.length - 1]?.link || '';
+          pushItem({
+            id: `studio-${s.id}`,
+            sourceApp: 'Estudio 320k',
+            versionLabel: s.album?.name ? `Álbum · ${s.album.name}` : 'Versión Original Completa',
+            title: (s.name || q).replace(/&quot;/g, '"').replace(/&amp;/g, '&'),
+            artist: (s.primaryArtists || 'Artista').replace(/&amp;/g, '&'),
+            album: (s.album?.name || 'Estudio 320 kbps').replace(/&amp;/g, '&'),
+            duration: Number(s.duration) || 0,
+            coverUrl: bestCover,
+            hasVideo: false,
+            isFullTrack: true,
+            audioStreamUrl: bestAudio,
+            externalPageUrl: s.url,
+            downloadableDirect: true,
+            maxQualityLabel: 'MP3 / M4A 320 kbps',
+          });
+        }
+      } catch {
+        // ignore mirror failure
+      }
+    })(),
+    (async () => {
+      try {
+        const resp = await fetch(
+          `https://saavn.sumit.co/api/search/songs?query=${encodeURIComponent(q)}&limit=10`,
+          { signal: AbortSignal.timeout(5500) }
+        );
+        if (!resp.ok) return;
+        const data = (await resp.json()) as {
+          data?: {
+            results?: Array<{
+              id: string;
+              name?: string;
+              duration?: string | number;
+              artists?: { primary?: Array<{ name?: string }> };
+              album?: { name?: string };
+              image?: Array<{ url?: string; link?: string }>;
+              downloadUrl?: Array<{ url?: string; link?: string }>;
+              url?: string;
+            }>;
+          };
+        };
+        for (const s of data.data?.results || []) {
+          const dls = s.downloadUrl || [];
+          const bestDl = dls[dls.length - 1];
+          const bestAudio = bestDl?.url || bestDl?.link || '';
+          const bestImg = s.image?.[s.image.length - 1];
+          const bestCover = bestImg?.url || bestImg?.link || '';
+          const artistNames = (s.artists?.primary || []).map((a) => a.name).filter(Boolean).join(', ');
+          pushItem({
+            id: `studio-${s.id}`,
+            sourceApp: 'Estudio 320k',
+            versionLabel: s.album?.name ? `Álbum · ${s.album.name}` : 'Versión Original Completa',
+            title: (s.name || q).replace(/&quot;/g, '"').replace(/&amp;/g, '&'),
+            artist: (artistNames || 'Artista').replace(/&amp;/g, '&'),
+            album: (s.album?.name || 'Estudio 320 kbps').replace(/&amp;/g, '&'),
+            duration: Number(s.duration) || 0,
+            coverUrl: bestCover,
+            hasVideo: false,
+            isFullTrack: true,
+            audioStreamUrl: bestAudio,
+            externalPageUrl: s.url,
+            downloadableDirect: true,
+            maxQualityLabel: 'MP3 / M4A 320 kbps',
+          });
+        }
+      } catch {
+        // ignore mirror failure
+      }
+    })(),
+  ]);
+  return results;
 }
 
 async function searchAudius(q: string): Promise<MultiSourceResult[]> {
@@ -774,7 +839,215 @@ async function startServer() {
   app.use(express.json({ limit: '150mb' }));
 
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true });
+    res.json({ ok: true, aiAvailable: Boolean(geminiAi) });
+  });
+
+  // --- AI Music Discovery (Gemini Interactions API) ---
+  app.post('/api/ai/discover-songs', async (req, res) => {
+    try {
+      if (!geminiAi) {
+        res.status(503).json({
+          error: 'El servicio de IA no está configurado en este servidor. Revisa GEMINI_API_KEY en Settings > Secrets.',
+        });
+        return;
+      }
+      const prompt = String(req.body?.prompt || '').trim();
+      if (!prompt) {
+        res.status(400).json({ error: 'Escribe lo que buscas o describe la canción.' });
+        return;
+      }
+      const likedSongs = Array.isArray(req.body?.likedSongs) ? req.body.likedSongs.slice(0, 15) : [];
+      const likedContext =
+        likedSongs.length > 0
+          ? `\nCanciones que le gustan al usuario: ${likedSongs
+              .map((s: { title?: string; artist?: string }) => `${s.title || ''} - ${s.artist || ''}`)
+              .join(', ')}`
+          : '';
+
+      const interaction = await geminiAi.interactions.create({
+        model: 'gemini-helium',
+        system_instruction:
+          'Eres un experto musical en español para la app Sonora. Ayudas al usuario a encontrar canciones reales a partir de descripciones, estados de ánimo, fragmentos de letra, géneros o canciones similares. Recomienda únicamente canciones reales y populares o verificables. Responde siempre en español y en formato JSON estricto.',
+        input: `Solicitud del usuario: "${prompt}"${likedContext}\nDevuelve entre 6 y 8 canciones reales que coincidan.`,
+        generation_config: { thinking_level: 'low' },
+        store: false,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              summary: { type: 'string', description: 'Breve respuesta amable en español.' },
+              suggestions: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    title: { type: 'string' },
+                    artist: { type: 'string' },
+                    reason: { type: 'string' },
+                    searchQuery: { type: 'string' },
+                  },
+                  required: ['title', 'artist', 'reason', 'searchQuery'],
+                },
+              },
+            },
+            required: ['summary', 'suggestions'],
+          },
+        },
+      });
+
+      const raw = interaction.output_text?.trim() || '{}';
+      const parsed = JSON.parse(raw);
+      res.json(parsed);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Error consultando el asistente IA.';
+      res.status(502).json({ error: msg });
+    }
+  });
+
+  // --- AI Audio Recognition / Identify Song from Mic Clip ---
+  app.post('/api/ai/identify-audio', async (req, res) => {
+    try {
+      if (!geminiAi) {
+        res.status(503).json({
+          error: 'El reconocimiento de audio con IA no está configurado en este servidor. Revisa GEMINI_API_KEY en Settings > Secrets.',
+        });
+        return;
+      }
+      const audioBase64 = String(req.body?.audioBase64 || '').trim();
+      const rawMime = String(req.body?.mimeType || 'audio/webm').split(';')[0].trim().toLowerCase();
+      const allowedMime = rawMime.startsWith('audio/') ? rawMime : 'audio/webm';
+      const hint = String(req.body?.hint || '').trim();
+
+      if (!audioBase64 || audioBase64.length < 200) {
+        res.status(400).json({ error: 'El audio grabado es muy corto o está vacío. Intenta grabar 5 a 8 segundos cerca de la música.' });
+        return;
+      }
+
+      const interaction = await geminiAi.interactions.create({
+        model: 'gemini-helium',
+        system_instruction:
+          'Eres un sistema experto de reconocimiento musical en español. Escucha atentamente el audio proporcionado (puede ser una canción sonando, alguien cantando, tarareando o diciendo un fragmento de letra). Identifica la canción real más probable, el artista, la letra que escuchaste y da hasta 3 alternativas probables. Si no es posible identificarla con certeza, pon identified: false y sugiere alternativas cercanas según lo escuchado. Responde en JSON estricto.',
+        input: [
+          {
+            type: 'audio',
+            mime_type: allowedMime,
+            data: audioBase64,
+          },
+          {
+            type: 'text',
+            text: hint
+              ? `Identifica la canción en este audio. Pista adicional del usuario: "${hint}".`
+              : 'Identifica la canción, artista y letra presente en este audio.',
+          },
+        ],
+        generation_config: { thinking_level: 'low' },
+        store: false,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              identified: { type: 'boolean' },
+              title: { type: 'string' },
+              artist: { type: 'string' },
+              album: { type: 'string' },
+              confidence: { type: 'string' },
+              lyricsHeard: { type: 'string' },
+              searchQuery: { type: 'string' },
+              alternatives: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    title: { type: 'string' },
+                    artist: { type: 'string' },
+                    searchQuery: { type: 'string' },
+                  },
+                  required: ['title', 'artist', 'searchQuery'],
+                },
+              },
+            },
+            required: ['identified', 'title', 'artist', 'confidence', 'lyricsHeard', 'searchQuery', 'alternatives'],
+          },
+        },
+      });
+
+      const raw = interaction.output_text?.trim() || '{}';
+      const parsed = JSON.parse(raw);
+      res.json(parsed);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'No se pudo analizar el audio con IA.';
+      res.status(502).json({ error: msg });
+    }
+  });
+
+  // --- AI Personalized Mix Generator ---
+  app.post('/api/ai/generate-mix', async (req, res) => {
+    try {
+      if (!geminiAi) {
+        res.status(503).json({
+          error: 'El creador de mixes IA no está configurado en este servidor. Revisa GEMINI_API_KEY en Settings > Secrets.',
+        });
+        return;
+      }
+      const likedTracks = Array.isArray(req.body?.likedTracks) ? req.body.likedTracks.slice(0, 25) : [];
+      const mood = String(req.body?.mood || 'equilibrado').trim();
+      const customPrompt = String(req.body?.prompt || '').trim();
+
+      const trackListText =
+        likedTracks.length > 0
+          ? likedTracks
+              .map(
+                (t: { title?: string; artist?: string; genre?: string }) =>
+                  `- ${t.title || 'Sin título'} (${t.artist || 'Artista'}${t.genre ? `, ${t.genre}` : ''})`
+              )
+              .join('\n')
+          : 'Sin canciones favoritas previas: arma un mix variado popular actual en español e inglés.';
+
+      const interaction = await geminiAi.interactions.create({
+        model: 'gemini-helium',
+        system_instruction:
+          'Eres un DJ y curador musical experto de Sonora. Creas mixes personalizados con canciones reales que fluyen bien juntas, combinando el gusto del usuario con nuevos descubrimientos coherentes. Responde en español y en JSON estricto.',
+        input: `Crea un mix musical de 8 canciones reales.\nAmbiente deseado: ${mood}.\n${customPrompt ? `Indicaciones extra: ${customPrompt}.\n` : ''}Canciones que le gustan al usuario:\n${trackListText}`,
+        generation_config: { thinking_level: 'low' },
+        store: false,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              mixTitle: { type: 'string' },
+              description: { type: 'string' },
+              tracks: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    title: { type: 'string' },
+                    artist: { type: 'string' },
+                    reason: { type: 'string' },
+                    searchQuery: { type: 'string' },
+                  },
+                  required: ['title', 'artist', 'reason', 'searchQuery'],
+                },
+              },
+            },
+            required: ['mixTitle', 'description', 'tracks'],
+          },
+        },
+      });
+
+      const raw = interaction.output_text?.trim() || '{}';
+      const parsed = JSON.parse(raw);
+      res.json(parsed);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'No se pudo generar el mix con IA.';
+      res.status(502).json({ error: msg });
+    }
   });
 
   // Stream synthesized studio audio for built-in tracks
@@ -842,6 +1115,36 @@ async function startServer() {
     res.json({ results: combined });
   });
 
+  async function tryExtractYoutubeDirect(videoId: string): Promise<{ audioUrl: string | null; videoUrl: string | null } | null> {
+    try {
+      const yt = await getInnertube();
+      for (const client of ['IOS', 'ANDROID', 'TV_EMBEDDED', 'MWEB', 'WEB'] as const) {
+        try {
+          const info = await yt.getBasicInfo(videoId, { client });
+          if (info.playability_status?.status === 'OK' && info.streaming_data) {
+            const bestAudio = info.streaming_data.adaptive_formats
+              .filter((f) => f.has_audio && !f.has_video && f.url)
+              .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0))[0];
+            const bestMuxed = info.streaming_data.formats
+              .filter((f) => f.has_video && f.has_audio && f.url)
+              .sort((a, b) => (b.height || 0) - (a.height || 0))[0];
+            const hlsUrl = (info.streaming_data as { hls_manifest_url?: string }).hls_manifest_url || null;
+            const audioUrl = bestAudio?.url || bestMuxed?.url || hlsUrl || null;
+            const videoUrl = bestMuxed?.url || hlsUrl || null;
+            if (audioUrl || videoUrl) {
+              return { audioUrl, videoUrl };
+            }
+          }
+        } catch {
+          continue;
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return null;
+  }
+
   // Resolve YouTube track to direct stream or full-length studio 320k / Audius / Archive equivalent seamlessly
   app.post('/api/resolve-youtube', async (req, res) => {
     const { videoId, title, artist } = req.body as {
@@ -854,31 +1157,15 @@ async function startServer() {
       return;
     }
 
-    // Attempt live Innertube stream extraction first (works directly on residential / unblocked networks)
-    try {
-      const yt = await getInnertube();
-      for (const client of ['ANDROID', 'IOS', 'WEB'] as const) {
-        const info = await yt.getBasicInfo(videoId, { client });
-        if (info.playability_status?.status === 'OK' && info.streaming_data) {
-          const bestAudio = info.streaming_data.adaptive_formats
-            .filter((f) => f.has_audio && !f.has_video && f.url)
-            .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0))[0];
-          const bestMuxed = info.streaming_data.formats
-            .filter((f) => f.has_video && f.has_audio && f.url)
-            .sort((a, b) => (b.height || 0) - (a.height || 0))[0];
-          if (bestAudio?.url || bestMuxed?.url) {
-            res.json({
-              directYoutube: true,
-              audioUrl: bestAudio?.url || bestMuxed?.url,
-              videoUrl: bestMuxed?.url || null,
-              alternatives: [],
-            });
-            return;
-          }
-        }
-      }
-    } catch {
-      // Seamless auto-match to full-length 320k studio sources below
+    const direct = await tryExtractYoutubeDirect(videoId);
+    if (direct && (direct.audioUrl || direct.videoUrl)) {
+      res.json({
+        directYoutube: true,
+        audioUrl: direct.audioUrl,
+        videoUrl: direct.videoUrl,
+        alternatives: [],
+      });
+      return;
     }
 
     const cleanQuery =
@@ -888,7 +1175,7 @@ async function startServer() {
         .replace(/[-|]+/g, ' ')
         .trim() || `${artist || ''} ${title || ''}`.trim();
 
-    let [studio, audius, archive, itunes] = await Promise.all([
+    const [studio, audius, archive, itunes] = await Promise.all([
       searchStudioFull(cleanQuery),
       searchAudius(cleanQuery),
       searchArchive(cleanQuery),
@@ -903,11 +1190,88 @@ async function startServer() {
         fullTracks = [...s2, ...a2];
       }
     }
-    const alternatives = (fullTracks.length > 0 ? fullTracks : itunes).slice(0, 10);
+    const alternatives = (fullTracks.length > 0 ? fullTracks : itunes).slice(0, 12);
     res.json({
       directYoutube: false,
       alternatives,
     });
+  });
+
+  // Resolve ANY track (Apple Music / Deezer / Album / YouTube) to its best FULL-LENGTH audio or video stream
+  app.post('/api/resolve-full-track', async (req, res) => {
+    const { title, artist, mode = 'audio', youtubeId } = req.body as {
+      title?: string;
+      artist?: string;
+      mode?: 'audio' | 'video';
+      youtubeId?: string;
+    };
+
+    if (youtubeId) {
+      const direct = await tryExtractYoutubeDirect(youtubeId);
+      const picked = mode === 'video' ? direct?.videoUrl || direct?.audioUrl : direct?.audioUrl || direct?.videoUrl;
+      if (picked) {
+        res.json({ url: picked, isFullTrack: true, resolvedSource: 'YouTube Directo', alternatives: [] });
+        return;
+      }
+    }
+
+    const q = `${artist || ''} ${title || ''}`
+      .replace(/\((official|video|audio|lyrics?|hd|4k|en vivo|live|remastered)[^)]*\)/gi, '')
+      .replace(/\[(official|video|audio|lyrics?|hd|4k)[^\]]*\]/gi, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+    if (!q) {
+      res.json({ url: '', isFullTrack: false, alternatives: [] });
+      return;
+    }
+
+    const [studio, audius, archive, ytList] = await Promise.all([
+      searchStudioFull(q),
+      searchAudius(q),
+      searchArchive(q),
+      searchYoutube(q),
+    ]);
+
+    if (mode === 'video') {
+      const directVid = archive.find((a) => a.hasVideo && a.videoStreamUrl);
+      if (directVid?.videoStreamUrl) {
+        res.json({ url: directVid.videoStreamUrl, isFullTrack: true, resolvedSource: 'Internet Archive', alternatives: [...archive, ...ytList].slice(0, 10) });
+        return;
+      }
+      for (const yt of ytList.slice(0, 3)) {
+        if (!yt.youtubeId) continue;
+        const direct = await tryExtractYoutubeDirect(yt.youtubeId);
+        if (direct?.videoUrl) {
+          res.json({ url: direct.videoUrl, isFullTrack: true, resolvedSource: 'YouTube Video Completo', duration: yt.duration, alternatives: ytList.slice(0, 10) });
+          return;
+        }
+      }
+    }
+
+    const bestAudio = [...studio, ...audius, ...archive].find((a) => a.isFullTrack && a.audioStreamUrl);
+    if (bestAudio?.audioStreamUrl) {
+      res.json({
+        url: bestAudio.audioStreamUrl,
+        isFullTrack: true,
+        resolvedSource: bestAudio.sourceApp,
+        duration: bestAudio.duration,
+        alternatives: [...studio, ...audius, ...archive, ...ytList].slice(0, 10),
+      });
+      return;
+    }
+
+    for (const yt of ytList.slice(0, 3)) {
+      if (!yt.youtubeId) continue;
+      const direct = await tryExtractYoutubeDirect(yt.youtubeId);
+      const picked = mode === 'video' ? direct?.videoUrl || direct?.audioUrl : direct?.audioUrl || direct?.videoUrl;
+      if (picked) {
+        res.json({ url: picked, isFullTrack: true, resolvedSource: 'YouTube Completo', duration: yt.duration, alternatives: ytList.slice(0, 10) });
+        return;
+      }
+    }
+
+    res.json({ url: '', isFullTrack: false, alternatives: [...studio, ...audius, ...archive, ...ytList].slice(0, 10) });
   });
 
   // Sonora Vault Endpoints: persistent special archive folder (sonora_vault/) & portable .sonorapack
@@ -1123,7 +1487,12 @@ async function startServer() {
         const isAudioOnlySource = hasAudioOnlyHint ? true : !(await probeHasVideoStream(inputUrl));
         const uaArgs = inputUrl.startsWith('http://127.0.0.1')
           ? []
-          : ['-user_agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'];
+          : [
+              '-reconnect', '1',
+              '-reconnect_streamed', '1',
+              '-reconnect_delay_max', '5',
+              '-user_agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+            ];
 
         if (isAudioOnlySource) {
           if (coverInput) {
@@ -1168,7 +1537,12 @@ async function startServer() {
       } else {
         const uaArgs = inputUrl.startsWith('http://127.0.0.1')
           ? []
-          : ['-user_agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'];
+          : [
+              '-reconnect', '1',
+              '-reconnect_streamed', '1',
+              '-reconnect_delay_max', '5',
+              '-user_agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+            ];
         args.push(...uaArgs, '-i', inputUrl);
         const kbps = ['128', '192', '256', '320'].includes(bitrateRaw) ? `${bitrateRaw}k` : '320k';
 

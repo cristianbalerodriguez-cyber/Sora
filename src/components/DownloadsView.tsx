@@ -36,6 +36,7 @@ interface DownloadsViewProps {
   onPlayTrack: (track: MediaItem, mode?: 'audio' | 'video') => void;
   onPlayVaultEntry: (entry: VaultEntry, mode?: 'audio' | 'video') => void;
   onDeleteVaultEntry: (id: string) => void;
+  onDeleteOfflineTrack: (id: string) => void;
   onImportSonorapack: (file: File) => void;
   onOpenDownloadSheet: (track: MediaItem) => void;
 }
@@ -63,6 +64,7 @@ export const DownloadsView: React.FC<DownloadsViewProps> = ({
   onPlayTrack,
   onPlayVaultEntry,
   onDeleteVaultEntry,
+  onDeleteOfflineTrack,
   onImportSonorapack,
   onOpenDownloadSheet,
 }) => {
@@ -378,12 +380,21 @@ export const DownloadsView: React.FC<DownloadsViewProps> = ({
                             <CheckCircle2 className="w-4 h-4" />
                             <span>Lista</span>
                           </span>
+                          <button
+                            type="button"
+                            onClick={() => onCancelTask(task.id)}
+                            aria-label="Eliminar de descargas"
+                            title="Eliminar de la lista"
+                            className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg text-zinc-400 hover:text-rose-400 hover:bg-white/10"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
                         </div>
                       ) : (
                         <button
                           type="button"
                           onClick={() => onCancelTask(task.id)}
-                          aria-label="Cancelar descarga"
+                          aria-label="Cancelar o eliminar descarga"
                           className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-lg text-zinc-400 hover:text-rose-400 hover:bg-white/5"
                         >
                           <X className="w-4 h-4" />
@@ -480,6 +491,15 @@ export const DownloadsView: React.FC<DownloadsViewProps> = ({
                   className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-lg text-zinc-300 hover:text-white hover:bg-white/10"
                 >
                   <Download className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onDeleteOfflineTrack(track.id)}
+                  aria-label={`Eliminar ${track.title} de descargas`}
+                  title="Eliminar descarga"
+                  className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-lg text-zinc-400 hover:text-rose-400 hover:bg-white/10"
+                >
+                  <Trash2 className="w-4 h-4" />
                 </button>
               </div>
             </div>

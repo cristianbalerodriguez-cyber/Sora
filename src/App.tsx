@@ -6,6 +6,7 @@ import {
   Home,
   Library,
   Search,
+  Settings,
   Sliders,
   Disc3,
 } from 'lucide-react';
@@ -41,7 +42,12 @@ import {
   deleteKvBlob,
 } from './services/db';
 import { sonoraDsp } from './services/audioEngine';
-import { isBackendAvailable, resolvePlayableUrl, resolveYoutubeSmart } from './services/clientMediaApi';
+import {
+  isBackendAvailable,
+  isPreviewUrl,
+  resolveFullMediaForTrack,
+  resolvePlayableUrl,
+} from './services/clientMediaApi';
 import {
   PermissionState,
   checkMediaDownloadPermissions,
@@ -143,8 +149,19 @@ export default function App() {
   const [eqOpen, setEqOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsInitialSection, setSettingsInitialSection] = useState<'settings' | 'apk' | 'architecture'>('settings');
+  const [searchOverlayOpen, setSearchOverlayOpen] = useState(false);
+  const [searchInitialMode, setSearchInitialMode] = useState<'search' | 'ai' | 'mix' | 'url'>('search');
   const [downloadTarget, setDownloadTarget] = useState<DownloadSheetTarget | null>(null);
   const [editingTrack, setEditingTrack] = useState<MediaItem | null>(null);
+  const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+  const hasUserPlayedRef = useRef(false);
+
+  const showToast = useCallback((msg: string) => {
+    setToastMessage(msg);
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToastMessage(null), 3200);
+  }, []);
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -758,9 +775,12 @@ export default function App() {
   }, [currentTrack, isPlaying, handlePrev, handleNext, handleSeek, currentTime, duration]);
 
   // Native Android lockscreen & notification shade media control card (metadata fallback for Video/YouTube)
+  // NEVER start the foreground service cold on launch before the user plays something!
   const nativeNotifThrottleRef = useRef<number>(0);
   useEffect(() => {
+    if (isPlaying) hasUserPlayedRef.current = true;
     if (!currentTrack || !isNativeAndroid() || isNativeAudioActiveRef.current) return;
+    if (!hasUserPlayedRef.current) return;
     const now = Date.now();
     if (isPlaying && now - nativeNotifThrottleRef.current < 900) return;
     nativeNotifThrottleRef.current = now;
@@ -1077,29 +1097,40 @@ export default function App() {
         }
 
         const useBackend = await isBackendAvailable();
+        let effectiveUa = task.userAgent;
 
-        // Auto-resolve missing URLs, relative /api/ URLs (when no backend exists), or YouTube web links!
-        if (
-          !rawSource ||
-          (!useBackend && rawSource.startsWith('/api/')) ||
-          /youtube\.com\/|youtu\.be\//i.test(rawSource)
-        ) {
-          const ytMatch = /(?:v=|youtu\.be\/|shorts\/)([a-zA-Z0-9_-]{11})/.exec(rawSource);
-          const ytId = ytMatch?.[1] || (task.mediaId.startsWith('yt-') ? task.mediaId.slice(3) : '');
-          const resolved = await resolveYoutubeSmart(ytId, task.title, task.artist);
-          const candidate =
-            task.mode === 'video'
-              ? resolved.videoUrl || resolved.audioUrl || resolved.alternatives[0]?.videoStreamUrl || resolved.alternatives[0]?.audioStreamUrl || ''
-              : resolved.audioUrl || resolved.alternatives[0]?.audioStreamUrl || resolved.alternatives[0]?.videoStreamUrl || '';
-          if (candidate) {
-            rawSource = candidate;
-          } else {
-            throw new Error('No se encontró un enlace descargable disponible para este título. Prueba buscarlo en Estudio 320k o Audius.');
+        // Auto-upgrade missing URLs, relative /api/ URLs (when no backend exists), YouTube links,
+        // OR any 30-second preview clip (Apple Music / iTunes / Deezer / album tracks) to FULL length!
+        const isYtLink = /youtube\.com\/|youtu\.be\//i.test(rawSource);
+        const isShortPreview = isPreviewUrl(rawSource) || task.isFullTrack === false;
+        if (!rawSource || (!useBackend && rawSource.startsWith('/api/')) || isYtLink || isShortPreview) {
+          const ytMatch = /(?:v=|youtu\.be\/|shorts\/|embed\/|live\/)([a-zA-Z0-9_-]{11})/.exec(rawSource);
+          const ytId =
+            task.youtubeId ||
+            ytMatch?.[1] ||
+            (task.mediaId.startsWith('yt-') ? task.mediaId.slice(3) : undefined);
+
+          const resolved = await resolveFullMediaForTrack({
+            youtubeId: ytId,
+            title: task.title,
+            artist: task.artist,
+            sourceUrl: rawSource && !isYtLink ? rawSource : undefined,
+            mode: task.mode,
+            expectedDuration: task.expectedDuration,
+          });
+
+          if (resolved.url && (resolved.isFullTrack || !rawSource || isYtLink)) {
+            rawSource = resolved.url;
+            if (resolved.userAgent) effectiveUa = resolved.userAgent;
+          } else if (!rawSource || isYtLink) {
+            throw new Error(
+              'No se encontró un enlace completo descargable para este título. Prueba buscarlo en YouTube o Estudio 320k.'
+            );
           }
         }
 
         // Inside standalone Android APK: use native MediaStore streaming downloader
-        // (supports MP3/M4A/Opus/MP4/HLS of ANY size with REAL live progress events + offline localUri!)
+        // (supports MP3/M4A/Opus/MP4/HLS of ANY size with Range resume + chunked YouTube blocks!)
         if (!useBackend && hasNativeDownloader() && /^https?:\/\//i.test(rawSource)) {
           const guessMime =
             task.mode === 'video'
@@ -1115,6 +1146,7 @@ export default function App() {
             artist: task.artist,
             mode: task.mode,
             mimeType: guessMime,
+            userAgent: effectiveUa,
           });
           if (result?.started) {
             // Live progress, completion, localUri saving, and notifications are handled by onNativeDownloadProgress!
@@ -1352,15 +1384,87 @@ export default function App() {
         totalBytes: resolvedTarget.sizeBytes || 0,
         speedBytesPerSec: 0,
         saveToDevice: choice.saveToDevice,
+        youtubeId: resolvedTarget.youtubeId,
+        isFullTrack: resolvedTarget.isFullTrack,
+        expectedDuration: resolvedTarget.expectedDuration,
+        userAgent: resolvedTarget.userAgent,
         createdAt: Date.now(),
       };
 
       setDownloadTasks((prev) => [task, ...prev]);
       setDownloadTarget(null);
-      setActiveTab('downloads');
+      showToast(`Descarga iniciada: ${resolvedTarget.title}`);
       startTaskDownload(task);
     },
-    [startTaskDownload]
+    [startTaskDownload, showToast]
+  );
+
+  const handleBatchDownloadTracks = useCallback(
+    (targets: DownloadSheetTarget[], label?: string) => {
+      if (targets.length === 0) return;
+      const now = Date.now();
+      const newTasks: DownloadTask[] = targets.map((target, idx) => {
+        const safeName =
+          target.title.replace(/[^a-zA-Z0-9_-]+/g, '_').toLowerCase() || `sonora_track_${idx + 1}`;
+        return {
+          id: `task-${now}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+          mediaId: target.mediaId || `dl-${now}-${idx}`,
+          title: target.title,
+          artist: target.artist,
+          coverUrl: target.coverUrl,
+          sourceUrl: target.url,
+          filename: `${safeName}.mp3`,
+          mode: 'audio',
+          formatLabel: 'MP3',
+          qualityLabel: '320 kbps',
+          status: 'queued',
+          progress: 0,
+          downloadedBytes: 0,
+          totalBytes: target.sizeBytes || 0,
+          speedBytesPerSec: 0,
+          saveToDevice: true,
+          youtubeId: target.youtubeId,
+          isFullTrack: target.isFullTrack,
+          expectedDuration: target.expectedDuration,
+          userAgent: target.userAgent,
+          createdAt: now + idx,
+        };
+      });
+      setDownloadTasks((prev) => [...newTasks, ...prev]);
+      showToast(`Agregado a Descargas: ${label || `${newTasks.length} canciones`}`);
+      // Start sequentially in gentle pairs so Android devices never throttle or choke
+      newTasks.forEach((task, i) => {
+        window.setTimeout(() => startTaskDownload(task), i * 350);
+      });
+    },
+    [startTaskDownload, showToast]
+  );
+
+  const handleDeleteOfflineTrack = useCallback(
+    async (id: string) => {
+      try {
+        await deleteMediaBlob(id);
+      } catch {
+        // ignore
+      }
+      setDownloadTasks((prev) => {
+        prev
+          .filter((t) => t.mediaId === id)
+          .forEach((t) => {
+            abortControllersRef.current.get(t.id)?.abort();
+            nativeCancelDownload(t.id);
+          });
+        return prev.filter((t) => t.mediaId !== id);
+      });
+      setTracks((prev) =>
+        prev.map((tr) =>
+          tr.id === id ? { ...tr, isDownloaded: false, sizeBytes: undefined } : tr
+        )
+      );
+      refreshStorageStats();
+      showToast('Canción eliminada de Descargas');
+    },
+    [refreshStorageStats, showToast]
   );
 
   const handlePauseTask = useCallback((id: string) => {
@@ -1397,10 +1501,45 @@ export default function App() {
 
   const navItems: Array<{ id: TabId; label: string; icon: React.ComponentType<{ className?: string }> }> = [
     { id: 'home', label: 'Inicio', icon: Home },
-    { id: 'search', label: 'Buscar', icon: Search },
-    { id: 'library', label: 'Tu Biblioteca', icon: Library },
+    { id: 'library', label: 'Biblioteca', icon: Library },
     { id: 'downloads', label: 'Descargas', icon: Download },
   ];
+
+  const openSearchOverlay = (mode: 'search' | 'ai' | 'mix' | 'url' = 'search') => {
+    setSearchInitialMode(mode);
+    setSearchOverlayOpen(true);
+  };
+
+  const handleCreateAiMixPlaylist = useCallback(
+    (playlist: Playlist, resolvedTracks: MediaItem[], playNow: boolean) => {
+      setTracks((prev) => {
+        const existingIds = new Set(prev.map((t) => t.id));
+        const additions = resolvedTracks.filter((t) => !existingIds.has(t.id));
+        return additions.length > 0 ? [...additions, ...prev] : prev;
+      });
+      setPlaylists((prev) => [playlist, ...prev.filter((p) => p.id !== playlist.id)]);
+      setNotifications((prev) => [
+        {
+          id: `aimix-${Date.now()}`,
+          title: `Mix IA creado: ${playlist.name}`,
+          detail: `${resolvedTracks.length} canciones agregadas a Tu Biblioteca.`,
+          timestamp: Date.now(),
+          read: false,
+        },
+        ...prev,
+      ]);
+      if (playNow && resolvedTracks.length > 0) {
+        hasUserPlayedRef.current = true;
+        setQueue(resolvedTracks);
+        setCurrentTrackId(resolvedTracks[0].id);
+        setPlayerMode('audio');
+        setCurrentTime(0);
+        setDuration(resolvedTracks[0].duration || 0);
+        setIsPlaying(true);
+      }
+    },
+    []
+  );
 
   const openDownloadForTrack = (track: MediaItem) => {
     const usableUrl =
@@ -1540,6 +1679,17 @@ export default function App() {
         </div>
       </aside>
 
+      {/* Fixed Top-Right Full-Screen Search Button */}
+      <button
+        type="button"
+        onClick={() => openSearchOverlay('search')}
+        aria-label="Abrir búsqueda completa e IA"
+        className="fixed top-4 right-4 z-40 min-h-[44px] px-4 rounded-full bg-[#1C1C1C]/95 hover:bg-[#282828] backdrop-blur-md border border-white/15 shadow-lg text-white flex items-center gap-2 transition-colors"
+      >
+        <Search className="w-4 h-4 text-[var(--sonora-accent)]" />
+        <span className="text-xs font-bold">Buscar</span>
+      </button>
+
       {/* Main Scrollable Content Area */}
       <main className="relative z-10 flex-1 lg:pl-64 min-w-0">
         <div className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 pt-4 pb-36 lg:pb-28">
@@ -1558,6 +1708,8 @@ export default function App() {
               onPlayTrack={handlePlayTrack}
               onPlayPlaylist={handlePlayPlaylist}
               onOpenDownload={openDownloadForTrack}
+              onOpenAiMode={() => openSearchOverlay('ai')}
+              onOpenAiMix={() => openSearchOverlay('mix')}
               onOpenSettings={() => {
                 setSettingsInitialSection('settings');
                 setSettingsOpen(true);
@@ -1569,23 +1721,6 @@ export default function App() {
               onMarkNotificationsRead={() =>
                 setNotifications((prev) => prev.map((n) => ({ ...n, read: true })))
               }
-            />
-          )}
-
-          {activeTab === 'search' && (
-            <SearchAndUrlView
-              tracks={tracks}
-              currentTrackId={currentTrack?.id}
-              onPlayTrack={handlePlayTrack}
-              onOpenDownload={setDownloadTarget}
-              onAddExternalTrack={(extTrack, playImmediately, mode) => {
-                setTracks((prev) =>
-                  prev.some((t) => t.id === extTrack.id) ? prev : [extTrack, ...prev]
-                );
-                if (playImmediately) {
-                  handlePlayTrack(extTrack, mode || (extTrack.hasVideo ? 'video' : 'audio'));
-                }
-              }}
             />
           )}
 
@@ -1666,7 +1801,9 @@ export default function App() {
               onDeleteVaultEntry={async (id) => {
                 await fetch(`/api/vault/${encodeURIComponent(id)}`, { method: 'DELETE' });
                 await fetchVault();
+                showToast('Eliminado de la bóveda');
               }}
+              onDeleteOfflineTrack={handleDeleteOfflineTrack}
               onImportSonorapack={async (file) => {
                 try {
                   const text = await file.text();
@@ -1711,6 +1848,22 @@ export default function App() {
         onOpenEq={() => setEqOpen(true)}
       />
 
+      {/* Desktop Fixed Bottom-Right Settings Button */}
+      <button
+        type="button"
+        onClick={() => {
+          setSettingsInitialSection('settings');
+          setSettingsOpen(true);
+        }}
+        aria-label="Abrir configuración"
+        title="Configuración"
+        className="hidden lg:flex fixed bottom-5 right-5 z-40 min-w-[46px] min-h-[46px] px-4 rounded-full bg-[#1C1C1C]/95 hover:bg-[#282828] backdrop-blur-md border border-white/15 shadow-lg text-white items-center gap-2 transition-colors"
+      >
+        <Settings className="w-4 h-4 text-[var(--sonora-accent)]" />
+        <span className="text-xs font-bold">Ajustes</span>
+      </button>
+
+      {/* Mobile Bottom Navigation Bar (Ajustes pinned at bottom-right) */}
       <nav
         aria-label="Navegación principal"
         className="lg:hidden fixed bottom-0 left-0 right-0 z-30 h-[60px] pb-safe bg-[#121212]/95 backdrop-blur-lg border-t border-white/10 grid grid-cols-4 items-center"
@@ -1739,7 +1892,56 @@ export default function App() {
             </button>
           );
         })}
+        <button
+          type="button"
+          onClick={() => {
+            setSettingsInitialSection('settings');
+            setSettingsOpen(true);
+          }}
+          className={`relative flex flex-col items-center justify-center h-full transition-colors ${
+            settingsOpen ? 'text-white' : 'text-zinc-400 hover:text-zinc-200'
+          }`}
+        >
+          <Settings className={`w-5 h-5 ${settingsOpen ? 'text-[var(--sonora-accent)]' : ''}`} />
+          <span className="text-[10px] font-semibold tracking-tight mt-1 whitespace-nowrap">
+            Ajustes
+          </span>
+        </button>
       </nav>
+
+      {/* Full-Screen Search + AI Mode + Audio Recognition + AI Mix Overlay */}
+      <SearchAndUrlView
+        open={searchOverlayOpen}
+        initialMode={searchInitialMode}
+        tracks={tracks}
+        currentTrackId={currentTrack?.id}
+        onClose={() => setSearchOverlayOpen(false)}
+        onPlayTrack={handlePlayTrack}
+        onOpenDownload={setDownloadTarget}
+        onAddExternalTrack={(extTrack, playImmediately, mode) => {
+          setTracks((prev) =>
+            prev.some((t) => t.id === extTrack.id) ? prev : [extTrack, ...prev]
+          );
+          if (playImmediately) {
+            handlePlayTrack(extTrack, mode || (extTrack.hasVideo ? 'video' : 'audio'));
+            showToast(`Reproduciendo: ${extTrack.title}`);
+          }
+        }}
+        onBatchDownloadTracks={handleBatchDownloadTracks}
+        onCreateAiMixPlaylist={handleCreateAiMixPlaylist}
+      />
+
+      {/* Non-blocking Toast Banner (confirms playback/downloads without leaving current screen) */}
+      {toastMessage && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-20 lg:bottom-6 left-1/2 -translate-x-1/2 z-[70] max-w-[90vw] px-4 py-2.5 rounded-full bg-[#222222]/95 border border-[var(--sonora-accent)]/50 text-xs font-bold text-white shadow-2xl backdrop-blur-md flex items-center gap-2 pointer-events-none"
+        >
+          <span className="w-2 h-2 rounded-full bg-[var(--sonora-accent)] shrink-0" />
+          <span className="truncate">{toastMessage}</span>
+        </div>
+      )}
 
       <FullPlayerModal
         open={fullPlayerOpen}

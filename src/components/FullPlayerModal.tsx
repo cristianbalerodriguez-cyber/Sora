@@ -95,7 +95,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
   return (
     <div
       aria-hidden={!open}
-      className={`fixed inset-0 z-40 flex flex-col overflow-y-auto transition-opacity duration-200 ${
+      className={`fixed inset-0 z-[55] flex flex-col overflow-y-auto transition-opacity duration-200 ${
         open ? 'opacity-100 visible pointer-events-auto' : 'opacity-0 invisible pointer-events-none'
       }`}
       style={{

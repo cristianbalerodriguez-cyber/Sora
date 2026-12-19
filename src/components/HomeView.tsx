@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Bell, Clock, Download, Image as ImageIcon, Paintbrush, Play, RotateCcw, Settings, Video, X } from 'lucide-react';
+import { Bell, Clock, Download, Image as ImageIcon, Paintbrush, Play, RotateCcw, Sparkles, Video, Wand2, X } from 'lucide-react';
 import { AppSettings, MediaItem, NotificationItem, Playlist } from '../types/media';
 import { PWAInstallButton } from './PWAInstallButton';
 
@@ -26,6 +26,8 @@ interface HomeViewProps {
   onPlayTrack: (track: MediaItem, mode?: 'audio' | 'video') => void;
   onPlayPlaylist: (playlist: Playlist) => void;
   onOpenDownload: (track: MediaItem) => void;
+  onOpenAiMode: () => void;
+  onOpenAiMix: () => void;
   onOpenSettings: () => void;
   onOpenApkCenter: () => void;
   onMarkNotificationsRead: () => void;
@@ -52,7 +54,8 @@ export const HomeView: React.FC<HomeViewProps> = ({
   onPlayTrack,
   onPlayPlaylist,
   onOpenDownload,
-  onOpenSettings,
+  onOpenAiMode,
+  onOpenAiMix,
   onOpenApkCenter,
   onMarkNotificationsRead,
 }) => {
@@ -88,13 +91,13 @@ export const HomeView: React.FC<HomeViewProps> = ({
 
   return (
     <div className="space-y-8 pb-8">
-      {/* Header with Dynamic Greeting + Notifications, History, Settings */}
-      <header className="flex items-center justify-between gap-4 pt-2">
-        <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight text-white">
+      {/* Header with Dynamic Greeting + Notifications, History, Theme (space reserved on right for Search button) */}
+      <header className="flex items-center justify-between gap-3 pt-2 pr-24 sm:pr-28">
+        <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight text-white truncate">
           {getDynamicGreeting()}
         </h1>
 
-        <div className="flex items-center gap-1.5 relative">
+        <div className="flex items-center gap-1 relative shrink-0">
           <div className="lg:hidden">
             <PWAInstallButton compact onOpenApkCenter={onOpenApkCenter} />
           </div>
@@ -107,7 +110,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
             }}
             aria-label="Personalizar fondo de inicio"
             title="Personalizar fondo"
-            className={`min-w-[44px] min-h-[44px] flex items-center justify-center rounded-full transition-colors ${
+            className={`min-w-[42px] min-h-[42px] flex items-center justify-center rounded-full transition-colors ${
               showBgPicker ? 'bg-white/15 text-[var(--sonora-accent)]' : 'text-zinc-300 hover:text-white hover:bg-white/10'
             }`}
           >
@@ -123,7 +126,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
               onMarkNotificationsRead();
             }}
             aria-label="Notificaciones"
-            className="relative min-w-[44px] min-h-[44px] flex items-center justify-center rounded-full text-zinc-300 hover:text-white hover:bg-white/10 transition-colors"
+            className="relative min-w-[42px] min-h-[42px] flex items-center justify-center rounded-full text-zinc-300 hover:text-white hover:bg-white/10 transition-colors"
           >
             <Bell className="w-5 h-5" />
             {unreadCount > 0 && (
@@ -139,20 +142,11 @@ export const HomeView: React.FC<HomeViewProps> = ({
               setShowBgPicker(false);
             }}
             aria-label="Historial de reproducción"
-            className={`min-w-[44px] min-h-[44px] flex items-center justify-center rounded-full transition-colors ${
+            className={`min-w-[42px] min-h-[42px] flex items-center justify-center rounded-full transition-colors ${
               showHistory ? 'bg-white/15 text-white' : 'text-zinc-300 hover:text-white hover:bg-white/10'
             }`}
           >
             <Clock className="w-5 h-5" />
-          </button>
-
-          <button
-            type="button"
-            onClick={onOpenSettings}
-            aria-label="Ajustes y arquitectura"
-            className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-full text-zinc-300 hover:text-white hover:bg-white/10 transition-colors"
-          >
-            <Settings className="w-5 h-5" />
           </button>
 
           {/* Notifications Popover */}
@@ -184,6 +178,36 @@ export const HomeView: React.FC<HomeViewProps> = ({
           )}
         </div>
       </header>
+
+      {/* AI Discovery & Mix Quick Actions */}
+      <section className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <button
+          type="button"
+          onClick={onOpenAiMode}
+          className="p-3.5 rounded-2xl bg-[#181818]/90 hover:bg-[#222222] border border-white/10 flex items-center gap-3 text-left transition-colors"
+        >
+          <div className="w-10 h-10 rounded-xl bg-[var(--sonora-accent)] text-black flex items-center justify-center shrink-0">
+            <Sparkles className="w-5 h-5" />
+          </div>
+          <div className="min-w-0">
+            <p className="text-sm font-bold text-white truncate">Modo IA y búsqueda por audio</p>
+            <p className="text-xs text-zinc-400 truncate">Encuentra canciones describiéndolas o escuchándolas</p>
+          </div>
+        </button>
+        <button
+          type="button"
+          onClick={onOpenAiMix}
+          className="p-3.5 rounded-2xl bg-[#181818]/90 hover:bg-[#222222] border border-white/10 flex items-center gap-3 text-left transition-colors"
+        >
+          <div className="w-10 h-10 rounded-xl bg-purple-500 text-white flex items-center justify-center shrink-0">
+            <Wand2 className="w-5 h-5" />
+          </div>
+          <div className="min-w-0">
+            <p className="text-sm font-bold text-white truncate">Crear Mix con IA</p>
+            <p className="text-xs text-zinc-400 truncate">Mezcla canciones que te gustan en segundos</p>
+          </div>
+        </button>
+      </section>
 
       {/* Inline Background Customization Panel */}
       {showBgPicker && (

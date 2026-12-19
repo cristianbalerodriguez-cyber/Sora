@@ -7,7 +7,7 @@ import {
   MultiSourceResult,
   VideoResolution,
 } from '../types/media';
-import { resolveYoutubeSmart } from '../services/clientMediaApi';
+import { isPreviewUrl, resolveFullMediaForTrack } from '../services/clientMediaApi';
 
 export interface DownloadSheetTarget {
   mediaId?: string;
@@ -20,6 +20,9 @@ export interface DownloadSheetTarget {
   coverUrl: string;
   hasVideo: boolean;
   sizeBytes?: number;
+  isFullTrack?: boolean;
+  expectedDuration?: number;
+  userAgent?: string;
 }
 
 interface FormatQualitySheetProps {
@@ -43,43 +46,83 @@ export const FormatQualitySheet: React.FC<FormatQualitySheetProps> = ({ item, on
   const [resolvingYt, setResolvingYt] = useState(false);
   const [ytDirectAudio, setYtDirectAudio] = useState<string | null>(null);
   const [ytDirectVideo, setYtDirectVideo] = useState<string | null>(null);
+  const [ytDirectUa, setYtDirectUa] = useState<string | undefined>(undefined);
+  const [resolvedFull, setResolvedFull] = useState(false);
+  const [resolvedLabel, setResolvedLabel] = useState<string | null>(null);
   const [ytNote, setYtNote] = useState<string | null>(null);
   const [alternatives, setAlternatives] = useState<MultiSourceResult[]>([]);
   const [selectedAltId, setSelectedAltId] = useState<string | null>(null);
+
+  const needsFullUpgrade = Boolean(
+    item &&
+      (!item.url ||
+        /youtube\.com\/|youtu\.be\//i.test(item.url) ||
+        isPreviewUrl(item.url) ||
+        item.isFullTrack === false ||
+        Boolean(item.youtubeId))
+  );
 
   useEffect(() => {
     if (!item) return;
     setResolvingYt(false);
     setYtDirectAudio(null);
     setYtDirectVideo(null);
+    setYtDirectUa(undefined);
+    setResolvedFull(false);
+    setResolvedLabel(null);
     setYtNote(null);
     setAlternatives([]);
     setSelectedAltId(null);
 
-    const isYoutubeWebUrl = /youtube\.com\/|youtu\.be\//i.test(item.url || '');
-    if (item.youtubeId && (!item.url || isYoutubeWebUrl)) {
+    if (needsFullUpgrade) {
+      let cancelled = false;
       setResolvingYt(true);
-      resolveYoutubeSmart(item.youtubeId, item.title, item.artist)
+      resolveFullMediaForTrack({
+        youtubeId: item.youtubeId,
+        title: item.title,
+        artist: item.artist,
+        sourceUrl: item.url,
+        mode,
+        expectedDuration: item.expectedDuration,
+      })
         .then((data) => {
-          if (data.directYoutube && (data.audioUrl || data.videoUrl)) {
-            setYtDirectAudio(data.audioUrl || null);
-            setYtDirectVideo(data.videoUrl || null);
+          if (cancelled) return;
+          if (data.url && data.isFullTrack && !isPreviewUrl(data.url)) {
+            if (mode === 'video') setYtDirectVideo(data.url);
+            else setYtDirectAudio(data.url);
+            setYtDirectUa(data.userAgent);
+            setResolvedFull(true);
+            setResolvedLabel(data.resolvedSource || 'Fuente completa');
+            if (data.alternatives.length > 0) {
+              setAlternatives(data.alternatives);
+            }
           } else {
             const alts: MultiSourceResult[] = Array.isArray(data.alternatives) ? data.alternatives : [];
             setAlternatives(alts);
             if (alts.length > 0) {
-              setSelectedAltId(alts[0].id);
-            } else {
-              setYtNote('No se encontró una versión descargable automática para este título. Puedes buscarlo en Estudio 320k o pegar un enlace directo.');
+              const best = alts.find((a) => a.isFullTrack) || alts[0];
+              setSelectedAltId(best.id);
+              if (!best.isFullTrack) {
+                setYtNote('Solo se encontró un avance corto en este momento. Puedes buscar otro título o pegar un enlace directo.');
+              }
+            } else if (!item.url) {
+              setYtNote('No se encontró una versión descargable automática para este título. Prueba buscarlo en YouTube o pegar un enlace directo.');
             }
           }
         })
         .catch(() => {
-          setYtNote('No se pudo obtener el flujo directo en este momento.');
+          if (!cancelled) {
+            setYtNote('No se pudo obtener la versión completa en este momento.');
+          }
         })
-        .finally(() => setResolvingYt(false));
+        .finally(() => {
+          if (!cancelled) setResolvingYt(false);
+        });
+      return () => {
+        cancelled = true;
+      };
     }
-  }, [item]);
+  }, [item, mode, needsFullUpgrade]);
 
   if (!item) return null;
 
@@ -108,10 +151,17 @@ export const FormatQualitySheet: React.FC<FormatQualitySheetProps> = ({ item, on
 
   const handleConfirm = () => {
     if (!effectiveUrl) return;
+    const altEffectiveUrl = selectedAlt
+      ? mode === 'video'
+        ? selectedAlt.videoStreamUrl || selectedAlt.audioStreamUrl || selectedAlt.externalPageUrl || effectiveUrl
+        : selectedAlt.audioStreamUrl || selectedAlt.videoStreamUrl || selectedAlt.externalPageUrl || effectiveUrl
+      : effectiveUrl;
+
     const resolvedTarget: DownloadSheetTarget = selectedAlt
       ? {
           mediaId: selectedAlt.id,
-          url: effectiveUrl,
+          url: altEffectiveUrl,
+          youtubeId: selectedAlt.youtubeId,
           sourceApp: selectedAlt.sourceApp,
           title: selectedAlt.title,
           artist: selectedAlt.artist,
@@ -119,10 +169,14 @@ export const FormatQualitySheet: React.FC<FormatQualitySheetProps> = ({ item, on
           coverUrl: selectedAlt.coverUrl || item.coverUrl,
           hasVideo: selectedAlt.hasVideo || mode === 'video',
           sizeBytes: item.sizeBytes,
+          isFullTrack: selectedAlt.isFullTrack,
+          expectedDuration: selectedAlt.duration || item.expectedDuration,
         }
       : {
           ...item,
           url: effectiveUrl,
+          isFullTrack: resolvedFull || (Boolean(effectiveUrl) && !isPreviewUrl(effectiveUrl)),
+          userAgent: ytDirectUa || item.userAgent,
         };
 
     onConfirm(
@@ -140,7 +194,7 @@ export const FormatQualitySheet: React.FC<FormatQualitySheetProps> = ({ item, on
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-end md:items-center justify-center bg-black/75 backdrop-blur-sm"
+      className="fixed inset-0 z-[60] flex items-end md:items-center justify-center bg-black/75 backdrop-blur-sm"
       onClick={onClose}
     >
       <div
@@ -186,13 +240,13 @@ export const FormatQualitySheet: React.FC<FormatQualitySheetProps> = ({ item, on
           </div>
         )}
 
-        {!resolvingYt && (ytDirectAudio || ytDirectVideo) && (
+        {!resolvingYt && (resolvedFull || ytDirectAudio || ytDirectVideo) && (
           <div className="mb-4 p-3.5 rounded-xl bg-[var(--sonora-accent)]/10 border border-[var(--sonora-accent)]/35 flex items-center gap-2.5 text-xs text-[var(--sonora-accent)] font-semibold">
             <CheckCircle2 className="w-4 h-4 shrink-0" />
             <span>
-              {mode === 'video' && ytDirectVideo
-                ? 'Video completo MP4 listo para descargar directo en tu teléfono.'
-                : 'Audio completo listo para descargar directo en tu teléfono.'}
+              {mode === 'video'
+                ? `Video completo MP4 listo (${resolvedLabel || 'HD'}) para descargar en tu dispositivo.`
+                : `Canción completa lista (${resolvedLabel || 'Calidad máxima'}) para descargar sin conexión.`}
             </span>
           </div>
         )}

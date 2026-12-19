@@ -6,7 +6,16 @@ export interface NativeYoutubeResolution {
   videoUrl?: string | null;
   title?: string;
   duration?: number;
+  userAgent?: string;
   error?: string;
+}
+
+export interface NativeYoutubeSearchItem {
+  videoId: string;
+  title: string;
+  artist: string;
+  duration: number;
+  coverUrl: string;
 }
 
 export interface NativeMediaNotificationState {
@@ -67,6 +76,7 @@ interface CapacitorPluginHandle {
 
 interface SonoraNativePlugin {
   resolveYoutube?: (opts: { videoId: string }) => Promise<NativeYoutubeResolution>;
+  searchYoutube?: (opts: { query: string; limit?: number }) => Promise<{ items?: NativeYoutubeSearchItem[] }>;
   downloadFile?: (opts: {
     taskId: string;
     url: string;
@@ -75,6 +85,7 @@ interface SonoraNativePlugin {
     artist?: string;
     mode: 'audio' | 'video';
     mimeType?: string;
+    userAgent?: string;
   }) => Promise<{ started?: boolean; localUri?: string; path?: string; error?: string }>;
   cancelDownload?: (opts: { taskId: string }) => Promise<void>;
   playNativeAudio?: (opts: {
@@ -96,6 +107,7 @@ interface SonoraNativePlugin {
   updateMediaNotification?: (opts: NativeMediaNotificationState) => Promise<void>;
   hideMediaNotification?: () => Promise<void>;
   requestBatteryExemption?: () => Promise<void>;
+  requestAudioPermission?: () => Promise<{ granted?: boolean }>;
   addListener?: (
     eventName: 'mediaAction' | 'playbackTick' | 'downloadProgress',
     callback: (event: unknown) => void
@@ -289,11 +301,23 @@ export async function nativeResolveYoutube(videoId: string): Promise<NativeYoutu
         videoUrl: res.videoUrl || null,
         title: res.title,
         duration: res.duration,
+        userAgent: res.userAgent,
       };
     }
     return null;
   } catch {
     return null;
+  }
+}
+
+export async function nativeSearchYoutube(query: string, limit = 12): Promise<NativeYoutubeSearchItem[]> {
+  const native = getSonoraNative();
+  if (!isNativeAndroid() || !native?.searchYoutube || !query.trim()) return [];
+  try {
+    const res = await native.searchYoutube({ query: query.trim(), limit });
+    return Array.isArray(res?.items) ? res.items.filter((it) => Boolean(it?.videoId)) : [];
+  } catch {
+    return [];
   }
 }
 
@@ -305,6 +329,7 @@ export async function nativeDownloadFile(opts: {
   artist?: string;
   mode: 'audio' | 'video';
   mimeType?: string;
+  userAgent?: string;
 }): Promise<{ started: boolean; path?: string; error?: string } | null> {
   const native = getSonoraNative();
   if (!isNativeAndroid() || !native?.downloadFile || !opts.url) return null;
@@ -478,6 +503,19 @@ export function requestBatteryOptimizationExemption(): void {
   } catch {
     // ignore
   }
+}
+
+export async function requestMicrophonePermission(): Promise<boolean> {
+  const native = getSonoraNative();
+  if (isNativeAndroid() && native?.requestAudioPermission) {
+    try {
+      const res = await native.requestAudioPermission();
+      return Boolean(res?.granted);
+    } catch {
+      return false;
+    }
+  }
+  return true;
 }
 
 function blobToBase64(blob: Blob): Promise<string> {

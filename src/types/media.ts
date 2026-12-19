@@ -114,6 +114,10 @@ export interface DownloadTask {
   saveToDevice: boolean;
   vaultFilename?: string;
   downloadBlobUrl?: string;
+  youtubeId?: string;
+  isFullTrack?: boolean;
+  expectedDuration?: number;
+  userAgent?: string;
   createdAt: number;
 }
 

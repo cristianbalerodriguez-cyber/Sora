@@ -3,7 +3,26 @@ import {
   fetchWithTimeout,
   isLocalWebviewWithoutBackend,
   nativeResolveYoutube,
+  nativeSearchYoutube,
 } from './nativeAndroid';
+
+/**
+ * Returns true when a URL points to a 30-second preview clip (Apple Music / iTunes / Deezer)
+ * rather than a complete song or video.
+ */
+export function isPreviewUrl(url?: string | null): boolean {
+  if (!url) return false;
+  const lower = url.toLowerCase();
+  return (
+    lower.includes('audio-ssl.itunes.apple.com') ||
+    lower.includes('video-ssl.itunes.apple.com') ||
+    lower.includes('itunes.apple.com/itunes-assets') ||
+    lower.includes('mzstatic.com') && lower.includes('preview') ||
+    lower.includes('cdns-preview') ||
+    lower.includes('dzcdn.net/stream') ||
+    lower.includes('p.scdn.co/mp3-preview')
+  );
+}
 
 let backendAvailableCache: boolean | null = null;
 let lastBackendCheckMs = 0;
@@ -185,10 +204,33 @@ async function searchStudioFullClient(q: string): Promise<MultiSourceResult[]> {
 }
 
 async function searchYoutubeViaPipedClient(q: string): Promise<MultiSourceResult[]> {
+  // 1. Inside Android APK: query YouTube directly from the phone's own IP (100% full songs & videos, zero CORS!)
+  const nativeItems = await nativeSearchYoutube(q, 12);
+  if (nativeItems.length > 0) {
+    return nativeItems.map((v) => ({
+      id: `yt-${v.videoId}`,
+      sourceApp: 'YouTube' as const,
+      versionLabel: classifyYoutubeVersion(v.title || ''),
+      title: v.title || q,
+      artist: v.artist || 'YouTube',
+      album: 'YouTube · Completo',
+      duration: v.duration && v.duration > 0 ? v.duration : 0,
+      coverUrl: v.coverUrl || `https://i.ytimg.com/vi/${v.videoId}/hqdefault.jpg`,
+      hasVideo: true,
+      isFullTrack: true,
+      youtubeId: v.videoId,
+      externalPageUrl: `https://www.youtube.com/watch?v=${v.videoId}`,
+      downloadableDirect: true,
+      maxQualityLabel: 'MP4 HD / M4A Original',
+    }));
+  }
+
+  // 2. Fallback to public Piped mirrors
   const instances = [
     'https://api.piped.private.coffee',
     'https://pipedapi.kavin.rocks',
     'https://pipedapi.adminforge.de',
+    'https://pipedapi.reallyaweso.me',
   ];
   for (const base of instances) {
     try {
@@ -460,18 +502,87 @@ export async function searchMusicMultiSource(
   return combined;
 }
 
+export interface FullMediaResolution {
+  directYoutube: boolean;
+  audioUrl?: string | null;
+  videoUrl?: string | null;
+  userAgent?: string;
+  isFullTrack: boolean;
+  duration?: number;
+  resolvedSource?: string;
+  alternatives: MultiSourceResult[];
+}
+
+function cleanTrackQuery(title: string, artist: string): string {
+  const cleanedTitle = (title || '')
+    .replace(/\((official|video|audio|lyrics?|hd|4k|en vivo|live|remastered|feat\.?[^)]*)[^)]*\)/gi, '')
+    .replace(/\[(official|video|audio|lyrics?|hd|4k)[^\]]*\]/gi, '')
+    .replace(/[-|]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const cleanedArtist = (artist || '')
+    .replace(/\s*(vevo|official|music|topic)\s*$/i, '')
+    .trim();
+  if (cleanedArtist && !cleanedTitle.toLowerCase().includes(cleanedArtist.toLowerCase())) {
+    return `${cleanedArtist} ${cleanedTitle}`.trim();
+  }
+  return cleanedTitle || cleanedArtist;
+}
+
+function scoreCandidate(
+  item: MultiSourceResult,
+  targetTitle: string,
+  targetArtist: string,
+  expectedDuration?: number
+): number {
+  let score = 0;
+  if (item.isFullTrack) score += 100;
+  if (item.sourceApp === 'Estudio 320k') score += 35;
+  if (item.sourceApp === 'YouTube') score += 25;
+  if (item.sourceApp === 'Audius') score += 15;
+  if (item.sourceApp === 'Internet Archive') score += 10;
+
+  const tLower = item.title.toLowerCase();
+  const aLower = item.artist.toLowerCase();
+  const wantTitleWords = targetTitle
+    .toLowerCase()
+    .split(/[^a-z0-9áéíóúñ]+/)
+    .filter((w) => w.length >= 2);
+  const wantArtistWords = targetArtist
+    .toLowerCase()
+    .split(/[^a-z0-9áéíóúñ]+/)
+    .filter((w) => w.length >= 2);
+
+  for (const w of wantTitleWords) {
+    if (tLower.includes(w)) score += 12;
+  }
+  for (const w of wantArtistWords) {
+    if (aLower.includes(w) || tLower.includes(w)) score += 10;
+  }
+
+  // Strongly penalize short previews or wildly wrong lengths
+  if (item.duration > 0 && item.duration <= 45) score -= 90;
+  if (expectedDuration && expectedDuration > 60 && item.duration > 0) {
+    const diff = Math.abs(item.duration - expectedDuration);
+    if (diff <= 10) score += 35;
+    else if (diff <= 30) score += 18;
+    else if (diff > 180) score -= 25;
+  }
+  if (/cover|karaoke|tutorial|reaction|parody|1 hour|loop/i.test(tLower)) {
+    if (!/cover|karaoke|tutorial|reaction|parody|1 hour|loop/i.test(targetTitle)) {
+      score -= 40;
+    }
+  }
+  return score;
+}
+
 export async function resolveYoutubeSmart(
   videoId: string,
   title: string,
   artist: string
-): Promise<{
-  directYoutube: boolean;
-  audioUrl?: string | null;
-  videoUrl?: string | null;
-  alternatives: MultiSourceResult[];
-}> {
+): Promise<FullMediaResolution> {
   // 1. Inside Android APK: try native Java YouTube extractor FIRST from the phone's own IP!
-  //    Returns real full-length direct MP4 video + M4A audio URLs.
+  //    Returns real full-length direct MP4 video + M4A audio URLs with matching User-Agent.
   if (videoId) {
     const nativeRes = await nativeResolveYoutube(videoId);
     if (nativeRes && (nativeRes.audioUrl || nativeRes.videoUrl)) {
@@ -479,6 +590,10 @@ export async function resolveYoutubeSmart(
         directYoutube: true,
         audioUrl: nativeRes.audioUrl || null,
         videoUrl: nativeRes.videoUrl || null,
+        userAgent: nativeRes.userAgent,
+        isFullTrack: true,
+        duration: nativeRes.duration || undefined,
+        resolvedSource: 'YouTube Directo',
         alternatives: [],
       };
     }
@@ -494,57 +609,260 @@ export async function resolveYoutubeSmart(
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ videoId, title, artist }),
         },
-        12000
+        14000
       );
       if (resp.ok) {
         const data = await resp.json();
-        return {
-          directYoutube: Boolean(data.directYoutube),
-          audioUrl: data.audioUrl || null,
-          videoUrl: data.videoUrl || null,
-          alternatives: Array.isArray(data.alternatives) ? data.alternatives : [],
-        };
+        if (data.directYoutube && (data.audioUrl || data.videoUrl)) {
+          return {
+            directYoutube: true,
+            audioUrl: data.audioUrl || null,
+            videoUrl: data.videoUrl || null,
+            userAgent: data.userAgent,
+            isFullTrack: true,
+            resolvedSource: 'YouTube Directo',
+            alternatives: [],
+          };
+        }
+        const alts: MultiSourceResult[] = Array.isArray(data.alternatives) ? data.alternatives : [];
+        if (alts.length > 0) {
+          return {
+            directYoutube: false,
+            audioUrl: null,
+            videoUrl: null,
+            isFullTrack: alts.some((a) => a.isFullTrack),
+            alternatives: alts,
+          };
+        }
       }
     } catch {
       // Fall through to client-side full-track search
     }
   }
 
-  // 3. Fallback: search FULL-LENGTH Studio 320k (two mirrors), Audius & Internet Archive (prioritizing full tracks!)
-  const cleanQuery =
-    (title || '')
-      .replace(/\((official|video|audio|lyrics?|hd|4k|en vivo|live|remastered|feat\.?[^)]*)[^)]*\)/gi, '')
-      .replace(/\[(official|video|audio|lyrics?|hd|4k)[^\]]*\]/gi, '')
-      .replace(/[-|]+/g, ' ')
-      .trim() || `${artist || ''} ${title || ''}`.trim();
+  // 3. Fallback: search FULL-LENGTH Studio 320k (two mirrors), YouTube, Audius & Internet Archive
+  const fullQuery = cleanTrackQuery(title, artist);
+  const titleOnlyQuery = cleanTrackQuery(title, '');
 
-  const [studio, audius, archive, itunes] = await Promise.all([
-    searchStudioFullClient(cleanQuery),
-    searchAudiusClient(cleanQuery),
-    searchArchiveClient(cleanQuery),
-    searchItunesClient(cleanQuery),
+  const [studio, ytSearch, audius, archive, itunes] = await Promise.all([
+    searchStudioFullClient(fullQuery),
+    searchYoutubeViaPipedClient(fullQuery),
+    searchAudiusClient(fullQuery),
+    searchArchiveClient(fullQuery),
+    searchItunesClient(fullQuery),
   ]);
 
-  let fullTracks = [...studio, ...audius, ...archive];
-  if (fullTracks.length === 0) {
-    const shortQuery = cleanQuery.split(/\s+/).slice(0, 3).join(' ');
-    if (shortQuery && shortQuery !== cleanQuery) {
-      const [s2, a2, ar2] = await Promise.all([
-        searchStudioFullClient(shortQuery),
-        searchAudiusClient(shortQuery),
-        searchArchiveClient(shortQuery),
-      ]);
-      fullTracks = [...s2, ...a2, ...ar2];
-    }
+  let fullTracks = [...studio, ...ytSearch, ...audius, ...archive];
+  if (fullTracks.length === 0 && titleOnlyQuery && titleOnlyQuery !== fullQuery) {
+    const [s2, y2, a2, ar2] = await Promise.all([
+      searchStudioFullClient(titleOnlyQuery),
+      searchYoutubeViaPipedClient(titleOnlyQuery),
+      searchAudiusClient(titleOnlyQuery),
+      searchArchiveClient(titleOnlyQuery),
+    ]);
+    fullTracks = [...s2, ...y2, ...a2, ...ar2];
   }
 
-  // Always prefer full tracks over 30s previews
+  // Score best full tracks first
+  fullTracks.sort((a, b) => scoreCandidate(b, title, artist) - scoreCandidate(a, title, artist));
+
+  // If the best full match is a YouTube result inside APK, try resolving it directly too!
   const alternatives = (fullTracks.length > 0 ? fullTracks : itunes).slice(0, 12);
   return {
     directYoutube: false,
     audioUrl: null,
     videoUrl: null,
+    isFullTrack: alternatives.some((a) => a.isFullTrack),
     alternatives,
+  };
+}
+
+/**
+ * Guarantees we try our absolute hardest to find a FULL-LENGTH audio or video stream
+ * for ANY track (YouTube, Apple Music 30s preview, Deezer 30s preview, album tracks, etc.).
+ */
+export async function resolveFullMediaForTrack(opts: {
+  youtubeId?: string;
+  title: string;
+  artist: string;
+  sourceUrl?: string;
+  mode: 'audio' | 'video';
+  expectedDuration?: number;
+}): Promise<{
+  url: string;
+  userAgent?: string;
+  isFullTrack: boolean;
+  resolvedSource?: string;
+  duration?: number;
+  alternatives: MultiSourceResult[];
+}> {
+  const { youtubeId, title, artist, sourceUrl, mode, expectedDuration } = opts;
+
+  // 1. Direct YouTube videoId extraction
+  if (youtubeId) {
+    const ytRes = await resolveYoutubeSmart(youtubeId, title, artist);
+    const ytDirect = mode === 'video' ? ytRes.videoUrl || ytRes.audioUrl : ytRes.audioUrl || ytRes.videoUrl;
+    if (ytRes.directYoutube && ytDirect) {
+      return {
+        url: ytDirect,
+        userAgent: ytRes.userAgent,
+        isFullTrack: true,
+        resolvedSource: 'YouTube Directo',
+        duration: ytRes.duration,
+        alternatives: [],
+      };
+    }
+    // Check if alternatives contain a direct full-length track
+    const directFull = ytRes.alternatives.find((a) =>
+      mode === 'video'
+        ? a.isFullTrack && a.hasVideo && Boolean(a.videoStreamUrl)
+        : a.isFullTrack && Boolean(a.audioStreamUrl)
+    );
+    if (directFull) {
+      return {
+        url: (mode === 'video' ? directFull.videoStreamUrl || directFull.audioStreamUrl : directFull.audioStreamUrl) || '',
+        isFullTrack: true,
+        resolvedSource: directFull.sourceApp,
+        duration: directFull.duration,
+        alternatives: ytRes.alternatives,
+      };
+    }
+    // Try resolving the top alternative YouTube videoId if different
+    const altYt = ytRes.alternatives.find((a) => a.youtubeId && a.youtubeId !== youtubeId);
+    if (altYt?.youtubeId) {
+      const altDirect = await nativeResolveYoutube(altYt.youtubeId);
+      const picked = mode === 'video' ? altDirect?.videoUrl || altDirect?.audioUrl : altDirect?.audioUrl || altDirect?.videoUrl;
+      if (picked) {
+        return {
+          url: picked,
+          userAgent: altDirect?.userAgent,
+          isFullTrack: true,
+          resolvedSource: 'YouTube Alternativo',
+          duration: altDirect?.duration,
+          alternatives: ytRes.alternatives,
+        };
+      }
+    }
+  }
+
+  // 2. Backend unified full-track resolver (for Web preview)
+  if (await isBackendAvailable()) {
+    try {
+      const resp = await fetchWithTimeout(
+        '/api/resolve-full-track',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ title, artist, mode, expectedDuration, youtubeId }),
+        },
+        14000
+      );
+      if (resp.ok) {
+        const data = await resp.json();
+        if (data?.url && data?.isFullTrack) {
+          return {
+            url: data.url,
+            userAgent: data.userAgent,
+            isFullTrack: true,
+            resolvedSource: data.resolvedSource,
+            duration: data.duration,
+            alternatives: Array.isArray(data.alternatives) ? data.alternatives : [],
+          };
+        }
+      }
+    } catch {
+      // fall through to client-side multi-source upgrade
+    }
+  }
+
+  // 3. Multi-source full-track search (Native YouTube Search + Studio 320k 2 mirrors + Audius + Archive)
+  const fullQuery = cleanTrackQuery(title, artist);
+  const shortQuery = cleanTrackQuery(title, '');
+  const [ytList, studioList, audiusList, archiveList] = await Promise.all([
+    searchYoutubeViaPipedClient(fullQuery),
+    searchStudioFullClient(fullQuery),
+    searchAudiusClient(fullQuery),
+    searchArchiveClient(fullQuery),
+  ]);
+
+  let pool = [...studioList, ...ytList, ...audiusList, ...archiveList];
+  if (pool.length === 0 && shortQuery && shortQuery !== fullQuery) {
+    const [y2, s2, a2, ar2] = await Promise.all([
+      searchYoutubeViaPipedClient(shortQuery),
+      searchStudioFullClient(shortQuery),
+      searchAudiusClient(shortQuery),
+      searchArchiveClient(shortQuery),
+    ]);
+    pool = [...s2, ...y2, ...a2, ...ar2];
+  }
+
+  pool.sort((a, b) => scoreCandidate(b, title, artist, expectedDuration) - scoreCandidate(a, title, artist, expectedDuration));
+
+  // If video requested, try YouTube video candidates first so user gets FULL video (not just audio!)
+  if (mode === 'video') {
+    for (const candidate of pool.filter((c) => c.hasVideo && c.isFullTrack).slice(0, 3)) {
+      if (candidate.videoStreamUrl && !isPreviewUrl(candidate.videoStreamUrl)) {
+        return {
+          url: candidate.videoStreamUrl,
+          isFullTrack: true,
+          resolvedSource: candidate.sourceApp,
+          duration: candidate.duration,
+          alternatives: pool.slice(0, 10),
+        };
+      }
+      if (candidate.youtubeId) {
+        const res = await nativeResolveYoutube(candidate.youtubeId);
+        if (res?.videoUrl) {
+          return {
+            url: res.videoUrl,
+            userAgent: res.userAgent,
+            isFullTrack: true,
+            resolvedSource: 'YouTube Video Completo',
+            duration: res.duration || candidate.duration,
+            alternatives: pool.slice(0, 10),
+          };
+        }
+      }
+    }
+  }
+
+  // Audio mode (or fallback if no full video found): check direct Studio 320k / Audius / Archive first
+  const directAudioCandidates = pool.filter(
+    (c) => c.isFullTrack && c.audioStreamUrl && !isPreviewUrl(c.audioStreamUrl)
+  );
+  if (directAudioCandidates.length > 0) {
+    const best = directAudioCandidates[0];
+    return {
+      url: best.audioStreamUrl!,
+      isFullTrack: true,
+      resolvedSource: best.sourceApp,
+      duration: best.duration,
+      alternatives: pool.slice(0, 10),
+    };
+  }
+
+  // Next, try resolving top 3 YouTube matches natively on the phone!
+  for (const ytCand of pool.filter((c) => c.youtubeId).slice(0, 3)) {
+    const res = await nativeResolveYoutube(ytCand.youtubeId!);
+    const picked = mode === 'video' ? res?.videoUrl || res?.audioUrl : res?.audioUrl || res?.videoUrl;
+    if (picked) {
+      return {
+        url: picked,
+        userAgent: res?.userAgent,
+        isFullTrack: true,
+        resolvedSource: 'YouTube Completo',
+        duration: res?.duration || ytCand.duration,
+        alternatives: pool.slice(0, 10),
+      };
+    }
+  }
+
+  // Last resort: return original sourceUrl (marked honestly as preview if it's a preview URL)
+  return {
+    url: sourceUrl || '',
+    isFullTrack: Boolean(sourceUrl) && !isPreviewUrl(sourceUrl),
+    resolvedSource: undefined,
+    alternatives: pool.slice(0, 10),
   };
 }
 

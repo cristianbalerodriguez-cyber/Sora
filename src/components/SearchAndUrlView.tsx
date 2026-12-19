@@ -1,12 +1,49 @@
-import React, { useState } from 'react';
-import { Download, Link2, Play, Search, Video, Loader2, Disc3, History, Pencil, Trash2, Check, X } from 'lucide-react';
-import { MediaItem, MultiSourceResult, SearchHistoryEntry } from '../types/media';
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  Download,
+  Link2,
+  Play,
+  Search,
+  Video,
+  Loader2,
+  Disc3,
+  History,
+  Pencil,
+  Trash2,
+  Check,
+  X,
+  Mic,
+  MicOff,
+  Sparkles,
+  Wand2,
+  ArrowLeft,
+  ListMusic,
+  AlertCircle,
+} from 'lucide-react';
+import { MediaItem, MultiSourceResult, Playlist, SearchHistoryEntry } from '../types/media';
 import { COVER_SOLAR } from '../data/catalog';
 import { DownloadSheetTarget } from './FormatQualitySheet';
 import { formatTime } from './MiniPlayer';
 import { probeUrlSmart, searchMusicMultiSource } from '../services/clientMediaApi';
-import { isLocalWebviewWithoutBackend } from '../services/nativeAndroid';
+import {
+  isLocalWebviewWithoutBackend,
+  requestMicrophonePermission,
+} from '../services/nativeAndroid';
 import { loadSearchHistory, saveSearchHistory } from '../services/db';
+import {
+  AiAudioIdentifyResponse,
+  AiDiscoverResponse,
+  AiSongSuggestion,
+  aiDiscoverSongs,
+  aiGenerateMix,
+  aiIdentifyAudio,
+} from '../services/aiMusicApi';
+import {
+  AlbumSummary,
+  AlbumTrack,
+  fetchAlbumTracks,
+  searchAlbumsMultiSource,
+} from '../services/albumApi';
 
 interface ProbeResult {
   url: string;
@@ -24,22 +61,28 @@ interface ProbeResult {
 }
 
 interface SearchAndUrlViewProps {
+  open: boolean;
+  initialMode?: 'search' | 'ai' | 'mix' | 'url';
   tracks: MediaItem[];
   currentTrackId?: string;
+  onClose: () => void;
   onPlayTrack: (track: MediaItem, mode?: 'audio' | 'video') => void;
   onOpenDownload: (target: DownloadSheetTarget) => void;
   onAddExternalTrack: (track: MediaItem, playImmediately: boolean, mode?: 'audio' | 'video') => void;
+  onBatchDownloadTracks: (targets: DownloadSheetTarget[], label?: string) => void;
+  onCreateAiMixPlaylist: (playlist: Playlist, resolvedTracks: MediaItem[], playNow: boolean) => void;
 }
 
+type SearchPanelMode = 'search' | 'albums' | 'ai' | 'mix' | 'url';
 type SourceAppFilter = 'all' | 'studio' | 'youtube' | 'audius' | 'itunes' | 'deezer' | 'archive';
 type VersionFilter = 'all' | 'video' | 'audio' | 'live' | 'direct';
 
 const SOURCE_TABS: Array<{ id: SourceAppFilter; label: string }> = [
-  { id: 'all', label: 'Todas las apps' },
-  { id: 'studio', label: 'Estudio 320k (Completas)' },
+  { id: 'all', label: 'Todas las fuentes' },
+  { id: 'studio', label: 'Estudio 320k' },
   { id: 'youtube', label: 'YouTube' },
-  { id: 'audius', label: 'Audius (Completas)' },
-  { id: 'itunes', label: 'Apple Music & Video' },
+  { id: 'audius', label: 'Audius' },
+  { id: 'itunes', label: 'Apple Music' },
   { id: 'deezer', label: 'Deezer' },
   { id: 'archive', label: 'Internet Archive' },
 ];
@@ -49,15 +92,46 @@ const QUICK_SEARCHES = [
   'Daft Punk Instant Crush',
   'Bad Bunny Monaco',
   'The Weeknd Blinding Lights',
+  'Shakira',
+  'Peso Pluma',
 ];
 
+const MIX_MOODS = [
+  'Sorpréndeme',
+  'Fiesta',
+  'Relax',
+  'Entreno',
+  'Noche',
+  'Viaje',
+  'Concentración',
+];
+
+function blobToBase64Raw(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      const str = typeof reader.result === 'string' ? reader.result : '';
+      const idx = str.indexOf(',');
+      resolve(idx >= 0 ? str.slice(idx + 1) : str);
+    };
+    reader.onerror = () => reject(reader.error || new Error('No se pudo procesar el audio.'));
+    reader.readAsDataURL(blob);
+  });
+}
+
 export const SearchAndUrlView: React.FC<SearchAndUrlViewProps> = ({
+  open,
+  initialMode = 'search',
   tracks,
   currentTrackId,
+  onClose,
   onPlayTrack,
   onOpenDownload,
   onAddExternalTrack,
+  onBatchDownloadTracks,
+  onCreateAiMixPlaylist,
 }) => {
+  const [panelMode, setPanelMode] = useState<SearchPanelMode>(initialMode);
   const [query, setQuery] = useState('');
   const [sourceFilter, setSourceFilter] = useState<SourceAppFilter>('all');
   const [versionFilter, setVersionFilter] = useState<VersionFilter>('all');
@@ -67,13 +141,98 @@ export const SearchAndUrlView: React.FC<SearchAndUrlViewProps> = ({
   const [editingHistoryText, setEditingHistoryText] = useState('');
 
   const [onlineResults, setOnlineResults] = useState<MultiSourceResult[]>([]);
+  const [albumResults, setAlbumResults] = useState<AlbumSummary[]>([]);
+  const [selectedAlbum, setSelectedAlbum] = useState<AlbumSummary | null>(null);
+  const [albumTracks, setAlbumTracks] = useState<AlbumTrack[]>([]);
+  const [loadingAlbumTracks, setLoadingAlbumTracks] = useState(false);
+  const [selectedAlbumTrackIds, setSelectedAlbumTrackIds] = useState<Set<string>>(new Set());
   const [searchingOnline, setSearchingOnline] = useState(false);
   const [hasSearchedOnline, setHasSearchedOnline] = useState(false);
 
+  // URL probe
   const [urlInput, setUrlInput] = useState('');
   const [probing, setProbing] = useState(false);
   const [probeError, setProbeError] = useState<string | null>(null);
   const [probeResult, setProbeResult] = useState<ProbeResult | null>(null);
+
+  // AI Mode
+  const [aiPrompt, setAiPrompt] = useState('');
+  const [aiLoading, setAiLoading] = useState(false);
+  const [aiError, setAiError] = useState<string | null>(null);
+  const [aiResponse, setAiResponse] = useState<AiDiscoverResponse | null>(null);
+
+  // Audio Mic Recognition
+  const [isRecording, setIsRecording] = useState(false);
+  const [recordSeconds, setRecordSeconds] = useState(0);
+  const [identifyingAudio, setIdentifyingAudio] = useState(false);
+  const [audioIdError, setAudioIdError] = useState<string | null>(null);
+  const [audioIdResult, setAudioIdResult] = useState<AiAudioIdentifyResponse | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const audioChunksRef = useRef<Blob[]>([]);
+  const recordTimerRef = useRef<number | null>(null);
+  const autoStopTimerRef = useRef<number | null>(null);
+
+  // AI Mix Creator
+  const [mixMood, setMixMood] = useState<string>('Sorpréndeme');
+  const [mixCustomPrompt, setMixCustomPrompt] = useState('');
+  const [mixLoading, setMixLoading] = useState(false);
+  const [mixError, setMixError] = useState<string | null>(null);
+  const [mixStatusText, setMixStatusText] = useState('');
+  const [lastMixPreview, setLastMixPreview] = useState<{
+    title: string;
+    description: string;
+    tracks: MediaItem[];
+    playlist: Playlist;
+  } | null>(null);
+
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (open) {
+      setPanelMode(initialMode);
+      window.setTimeout(() => {
+        if (initialMode === 'search') searchInputRef.current?.focus();
+      }, 120);
+    } else {
+      stopRecordingCleanup();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, initialMode]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, onClose]);
+
+  const stopRecordingCleanup = () => {
+    if (recordTimerRef.current) {
+      window.clearInterval(recordTimerRef.current);
+      recordTimerRef.current = null;
+    }
+    if (autoStopTimerRef.current) {
+      window.clearTimeout(autoStopTimerRef.current);
+      autoStopTimerRef.current = null;
+    }
+    try {
+      mediaStreamRef.current?.getTracks().forEach((tr) => tr.stop());
+    } catch {
+      // ignore
+    }
+    mediaStreamRef.current = null;
+    mediaRecorderRef.current = null;
+    setIsRecording(false);
+    setRecordSeconds(0);
+  };
+
+  if (!open) return null;
+
+  const likedTracks = tracks.filter((t) => t.isFavorite);
+  const seedTracks = likedTracks.length > 0 ? likedTracks : tracks.slice(0, 8);
 
   const updateHistory = (next: SearchHistoryEntry[]) => {
     setSearchHistory(next);
@@ -124,55 +283,6 @@ export const SearchAndUrlView: React.FC<SearchAndUrlViewProps> = ({
     setEditingHistoryText('');
   };
 
-  const executeMultiAppSearch = async (searchTerm: string, source: SourceAppFilter = sourceFilter) => {
-    const clean = searchTerm.trim();
-    if (!clean) return;
-    recordSearchTerm(clean);
-    setSearchingOnline(true);
-    setHasSearchedOnline(true);
-    try {
-      const results = await searchMusicMultiSource(clean, source);
-      setOnlineResults(results);
-    } catch {
-      setOnlineResults([]);
-    } finally {
-      setSearchingOnline(false);
-    }
-  };
-
-  const handleSearchSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    executeMultiAppSearch(query, sourceFilter);
-  };
-
-  const handleSourceChange = (nextSource: SourceAppFilter) => {
-    setSourceFilter(nextSource);
-    if (query.trim()) {
-      executeMultiAppSearch(query, nextSource);
-    }
-  };
-
-  const filteredOnline = onlineResults.filter((item) => {
-    if (versionFilter === 'video') return item.hasVideo;
-    if (versionFilter === 'audio') return !item.hasVideo || item.versionLabel.toLowerCase().includes('audio');
-    if (versionFilter === 'live') {
-      const v = item.versionLabel.toLowerCase();
-      return v.includes('vivo') || v.includes('acústico') || v.includes('remix') || v.includes('cover');
-    }
-    if (versionFilter === 'direct') return item.downloadableDirect;
-    return true;
-  });
-
-  const localMatches = tracks.filter((t) => {
-    if (!query.trim()) return true;
-    const q = query.toLowerCase();
-    return (
-      t.title.toLowerCase().includes(q) ||
-      t.artist.toLowerCase().includes(q) ||
-      t.album.toLowerCase().includes(q)
-    );
-  });
-
   const convertResultToMediaItem = (item: MultiSourceResult): MediaItem => {
     const directMode = isLocalWebviewWithoutBackend();
     const playableAudio = item.audioStreamUrl
@@ -209,6 +319,149 @@ export const SearchAndUrlView: React.FC<SearchAndUrlViewProps> = ({
     };
   };
 
+  const executeMultiAppSearch = async (searchTerm: string, source: SourceAppFilter = sourceFilter) => {
+    const clean = searchTerm.trim();
+    if (!clean) return;
+    // Detect pasted URL automatically
+    if (/^https?:\/\//i.test(clean) && !clean.includes(' ')) {
+      setUrlInput(clean);
+      setPanelMode('url');
+      runUrlProbe(clean);
+      return;
+    }
+    if (panelMode !== 'albums') setPanelMode('search');
+    setSelectedAlbum(null);
+    setAlbumTracks([]);
+    setQuery(clean);
+    recordSearchTerm(clean);
+    setSearchingOnline(true);
+    setHasSearchedOnline(true);
+    try {
+      const [results, albums] = await Promise.all([
+        searchMusicMultiSource(clean, source),
+        searchAlbumsMultiSource(clean),
+      ]);
+      setOnlineResults(results);
+      setAlbumResults(albums);
+    } catch {
+      setOnlineResults([]);
+      setAlbumResults([]);
+    } finally {
+      setSearchingOnline(false);
+    }
+  };
+
+  const handleOpenAlbum = async (album: AlbumSummary) => {
+    setSelectedAlbum(album);
+    setPanelMode('albums');
+    setAlbumTracks([]);
+    setSelectedAlbumTrackIds(new Set());
+    setLoadingAlbumTracks(true);
+    try {
+      const list = await fetchAlbumTracks(album);
+      setAlbumTracks(list);
+      setSelectedAlbumTrackIds(new Set(list.map((t) => t.id)));
+    } catch {
+      setAlbumTracks([]);
+    } finally {
+      setLoadingAlbumTracks(false);
+    }
+  };
+
+  const toggleAlbumTrackSelection = (id: string) => {
+    setSelectedAlbumTrackIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const convertAlbumTrackToMediaItem = (tr: AlbumTrack): MediaItem => {
+    const directMode = isLocalWebviewWithoutBackend();
+    const playable = tr.audioUrl
+      ? directMode
+        ? tr.audioUrl
+        : `/api/proxy?url=${encodeURIComponent(tr.audioUrl)}`
+      : '';
+    return {
+      id: tr.id,
+      title: tr.title,
+      artist: tr.artist,
+      album: tr.album,
+      year: new Date().getFullYear(),
+      duration: tr.duration || 0,
+      genre: `${tr.sourceApp} · Álbum`,
+      coverUrl: tr.coverUrl || COVER_SOLAR,
+      accentColor: '#1DB954',
+      audioUrl: playable,
+      sourceApp: tr.sourceApp,
+      hasVideo: false,
+      format: tr.maxQualityLabel,
+      isFullTrack: tr.isFullTrack,
+      isDownloaded: false,
+      sourceUrl: tr.audioUrl,
+      addedAt: Date.now(),
+    };
+  };
+
+  const handleDownloadAlbumSelection = (allTracks: boolean) => {
+    const chosen = allTracks
+      ? albumTracks
+      : albumTracks.filter((t) => selectedAlbumTrackIds.has(t.id));
+    if (chosen.length === 0) return;
+    const targets: DownloadSheetTarget[] = chosen.map((t) => ({
+      mediaId: t.id,
+      url: t.audioUrl,
+      sourceApp: t.sourceApp,
+      title: t.title,
+      artist: t.artist,
+      album: t.album,
+      coverUrl: t.coverUrl || selectedAlbum?.coverUrl || COVER_SOLAR,
+      hasVideo: false,
+      isFullTrack: t.isFullTrack,
+      expectedDuration: t.duration,
+    }));
+    const label = allTracks
+      ? `Álbum "${selectedAlbum?.title || 'Álbum'}" (${targets.length} canciones)`
+      : `${targets.length} ${targets.length === 1 ? 'canción seleccionada' : 'canciones seleccionadas'} de "${selectedAlbum?.title || 'Álbum'}"`;
+    onBatchDownloadTracks(targets, label);
+  };
+
+  const handleSearchSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    executeMultiAppSearch(query, sourceFilter);
+  };
+
+  const handleSourceChange = (nextSource: SourceAppFilter) => {
+    setSourceFilter(nextSource);
+    if (query.trim()) {
+      executeMultiAppSearch(query, nextSource);
+    }
+  };
+
+  const filteredOnline = onlineResults.filter((item) => {
+    if (versionFilter === 'video') return item.hasVideo;
+    if (versionFilter === 'audio') return !item.hasVideo || item.versionLabel.toLowerCase().includes('audio');
+    if (versionFilter === 'live') {
+      const v = item.versionLabel.toLowerCase();
+      return v.includes('vivo') || v.includes('acústico') || v.includes('remix') || v.includes('cover');
+    }
+    if (versionFilter === 'direct') return item.downloadableDirect;
+    return true;
+  });
+
+  const localMatches = tracks.filter((t) => {
+    if (!query.trim()) return false;
+    const q = query.toLowerCase();
+    return (
+      t.title.toLowerCase().includes(q) ||
+      t.artist.toLowerCase().includes(q) ||
+      t.album.toLowerCase().includes(q) ||
+      t.genre.toLowerCase().includes(q)
+    );
+  });
+
   const handlePlayOnlineResult = (item: MultiSourceResult, mode: 'audio' | 'video') => {
     const mediaItem = convertResultToMediaItem(item);
     onAddExternalTrack(mediaItem, true, mode);
@@ -225,17 +478,15 @@ export const SearchAndUrlView: React.FC<SearchAndUrlViewProps> = ({
       album: item.album,
       coverUrl: item.coverUrl || COVER_SOLAR,
       hasVideo: item.hasVideo,
+      isFullTrack: item.isFullTrack,
+      expectedDuration: item.duration,
     });
   };
 
-  const handleProbeUrl = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const raw = urlInput.trim();
-    if (!raw) return;
+  const runUrlProbe = async (raw: string) => {
     setProbing(true);
     setProbeError(null);
     setProbeResult(null);
-
     try {
       const data = await probeUrlSmart(raw);
       setProbeResult(data as ProbeResult);
@@ -248,524 +499,1301 @@ export const SearchAndUrlView: React.FC<SearchAndUrlViewProps> = ({
     }
   };
 
+  const handleProbeUrl = (e: React.FormEvent) => {
+    e.preventDefault();
+    const raw = urlInput.trim();
+    if (!raw) return;
+    runUrlProbe(raw);
+  };
+
+  // --- AI Discovery Mode ---
+  const handleRunAiDiscover = async (e?: React.FormEvent, customText?: string) => {
+    if (e) e.preventDefault();
+    const text = (customText ?? aiPrompt).trim();
+    if (!text) return;
+    setAiPrompt(text);
+    setAiLoading(true);
+    setAiError(null);
+    setAiResponse(null);
+    try {
+      const data = await aiDiscoverSongs(
+        text,
+        likedTracks.map((t) => ({ title: t.title, artist: t.artist }))
+      );
+      setAiResponse(data);
+    } catch (err) {
+      setAiError(err instanceof Error ? err.message : 'No se pudo consultar el modo IA.');
+    } finally {
+      setAiLoading(false);
+    }
+  };
+
+  const handleSearchSuggestion = (suggestion: AiSongSuggestion) => {
+    const term = suggestion.searchQuery || `${suggestion.title} ${suggestion.artist}`;
+    executeMultiAppSearch(term, 'all');
+  };
+
+  // --- Audio Mic Song Recognition ---
+  const analyzeRecordedBlob = async (blob: Blob) => {
+    setIdentifyingAudio(true);
+    setAudioIdError(null);
+    setAudioIdResult(null);
+    try {
+      const base64 = await blobToBase64Raw(blob);
+      const mimeType = blob.type || 'audio/webm';
+      const result = await aiIdentifyAudio(base64, mimeType, query.trim() || undefined);
+      setAudioIdResult(result);
+      if (result.searchQuery && (result.identified || result.title)) {
+        executeMultiAppSearch(result.searchQuery || `${result.title} ${result.artist}`, 'all');
+      }
+    } catch (err) {
+      setAudioIdError(
+        err instanceof Error ? err.message : 'No se pudo identificar la canción con el audio.'
+      );
+    } finally {
+      setIdentifyingAudio(false);
+    }
+  };
+
+  const stopRecordingAndIdentify = () => {
+    const recorder = mediaRecorderRef.current;
+    if (recorder && recorder.state !== 'inactive') {
+      recorder.stop();
+    } else {
+      stopRecordingCleanup();
+    }
+  };
+
+  const handleStartAudioSearch = async () => {
+    setAudioIdError(null);
+    setAudioIdResult(null);
+
+    const granted = await requestMicrophonePermission();
+    if (!granted) {
+      setAudioIdError('Permite el acceso al micrófono para buscar canciones escuchando el audio.');
+      return;
+    }
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+      setAudioIdError('Este dispositivo no permite grabar audio desde el micrófono.');
+      return;
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      mediaStreamRef.current = stream;
+      audioChunksRef.current = [];
+
+      const mimeCandidate = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+        ? 'audio/webm;codecs=opus'
+        : MediaRecorder.isTypeSupported('audio/mp4')
+          ? 'audio/mp4'
+          : '';
+      const recorder = mimeCandidate
+        ? new MediaRecorder(stream, { mimeType: mimeCandidate })
+        : new MediaRecorder(stream);
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) {
+          audioChunksRef.current.push(ev.data);
+        }
+      };
+
+      recorder.onstop = () => {
+        const mime = recorder.mimeType || 'audio/webm';
+        const blob = new Blob(audioChunksRef.current, { type: mime });
+        stopRecordingCleanup();
+        if (blob.size > 500) {
+          analyzeRecordedBlob(blob);
+        } else {
+          setAudioIdError('No se captó suficiente audio. Acércate al sonido e intenta de nuevo.');
+        }
+      };
+
+      mediaRecorderRef.current = recorder;
+      recorder.start();
+      setIsRecording(true);
+      setRecordSeconds(0);
+
+      recordTimerRef.current = window.setInterval(() => {
+        setRecordSeconds((s) => s + 1);
+      }, 1000);
+
+      autoStopTimerRef.current = window.setTimeout(() => {
+        stopRecordingAndIdentify();
+      }, 7500);
+    } catch {
+      stopRecordingCleanup();
+      setAudioIdError('No se pudo abrir el micrófono. Revisa los permisos de audio.');
+    }
+  };
+
+  // --- AI Mix Creator ---
+  const handleCreateAiMix = async (playImmediately = true) => {
+    setMixLoading(true);
+    setMixError(null);
+    setMixStatusText('Analizando las canciones que te gustan...');
+    try {
+      const mixData = await aiGenerateMix(
+        seedTracks.map((t) => ({ title: t.title, artist: t.artist, genre: t.genre })),
+        mixMood,
+        mixCustomPrompt.trim() || undefined
+      );
+
+      setMixStatusText(`Buscando "${mixData.mixTitle}" en todas las fuentes...`);
+      const resolvedItems: MediaItem[] = [];
+      const seenIds = new Set<string>();
+
+      const lookupResults = await Promise.all(
+        (mixData.tracks || []).slice(0, 8).map(async (item) => {
+          try {
+            const found = await searchMusicMultiSource(
+              item.searchQuery || `${item.title} ${item.artist}`,
+              'all'
+            );
+            const best =
+              found.find((r) => r.downloadableDirect && r.audioStreamUrl) ||
+              found.find((r) => r.audioStreamUrl) ||
+              found[0];
+            return best ? convertResultToMediaItem(best) : null;
+          } catch {
+            return null;
+          }
+        })
+      );
+
+      for (const m of lookupResults) {
+        if (m && !seenIds.has(m.id)) {
+          seenIds.add(m.id);
+          resolvedItems.push(m);
+        }
+      }
+
+      if (resolvedItems.length === 0) {
+        throw new Error('La IA armó la lista, pero no se pudieron obtener enlaces reproducibles ahora.');
+      }
+
+      const playlist: Playlist = {
+        id: `ai-mix-${Date.now()}`,
+        name: mixData.mixTitle || `Mix IA · ${mixMood}`,
+        description: mixData.description || `Creado con IA basado en tus gustos (${mixMood})`,
+        coverUrl: resolvedItems[0]?.coverUrl || COVER_SOLAR,
+        trackIds: resolvedItems.map((t) => t.id),
+        createdAt: Date.now(),
+      };
+
+      setLastMixPreview({
+        title: playlist.name,
+        description: playlist.description,
+        tracks: resolvedItems,
+        playlist,
+      });
+      onCreateAiMixPlaylist(playlist, resolvedItems, playImmediately);
+    } catch (err) {
+      setMixError(err instanceof Error ? err.message : 'No se pudo generar el mix con IA.');
+    } finally {
+      setMixLoading(false);
+      setMixStatusText('');
+    }
+  };
+
   return (
-    <div className="space-y-8 pb-8">
-      <header className="pt-2 space-y-4">
-        <div>
-          <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight text-white">
-            Buscar Canciones y Videos Originales
-          </h1>
-          <p className="text-xs text-zinc-400 mt-1">
-            Encuentra versiones originales de YouTube, Audius, Apple Music, Deezer e Internet Archive para reproducir o descargar en MP3 y MP4 HD.
-          </p>
-        </div>
-
-        {/* Multi-App Search Form */}
-        <form onSubmit={handleSearchSubmit} className="flex flex-col sm:flex-row gap-2.5">
-          <div className="relative flex-1">
-            <Search className="w-4 h-4 text-zinc-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-            <input
-              type="search"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder="Escribe el nombre de la canción, artista o video..."
-              className="w-full h-12 pl-10 pr-4 rounded-xl bg-[#202020] border border-white/10 text-sm text-white placeholder:text-zinc-400 focus:outline-none focus:border-[var(--sonora-accent)]"
-            />
-          </div>
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Buscador completo e IA"
+      className="fixed inset-0 z-[45] bg-[#0B0B0B] flex flex-col overflow-hidden"
+    >
+      {/* Fixed Top Search Bar */}
+      <div className="shrink-0 bg-[#111111]/95 backdrop-blur-xl border-b border-white/10 px-3 sm:px-6 pt-3 pb-3 space-y-3">
+        <div className="max-w-5xl mx-auto flex items-center gap-2">
           <button
-            type="submit"
-            disabled={searchingOnline || !query.trim()}
-            className="min-h-[48px] px-5 rounded-xl bg-[var(--sonora-accent)] hover:brightness-110 disabled:opacity-50 text-sm font-bold text-black flex items-center justify-center gap-2 transition-all whitespace-nowrap shrink-0"
+            type="button"
+            onClick={onClose}
+            aria-label="Cerrar búsqueda"
+            className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-full bg-white/5 hover:bg-white/15 text-zinc-200 transition-colors shrink-0"
           >
-            {searchingOnline ? <Loader2 className="w-4 h-4 animate-spin" /> : <Search className="w-4 h-4" />}
-            <span>{searchingOnline ? 'Buscando...' : 'Buscar en apps'}</span>
+            <ArrowLeft className="w-5 h-5" />
           </button>
-        </form>
 
-        {/* Editable & Deletable Search History */}
-        {searchHistory.length > 0 && (
-          <div className="rounded-2xl bg-[#181818]/90 border border-white/10 p-3.5 space-y-2.5">
-            <div className="flex items-center justify-between gap-2">
-              <p className="text-xs font-bold text-zinc-200 flex items-center gap-1.5">
-                <History className="w-3.5 h-3.5 text-[var(--sonora-accent)]" />
-                <span>Historial de búsqueda ({searchHistory.length})</span>
-              </p>
-              <button
-                type="button"
-                onClick={handleClearHistory}
-                className="text-[11px] font-semibold text-zinc-400 hover:text-rose-400 transition-colors flex items-center gap-1"
-              >
-                <Trash2 className="w-3 h-3" />
-                <span>Borrar todo</span>
-              </button>
-            </div>
-
-            <div className="space-y-1.5 max-h-52 overflow-y-auto pr-0.5">
-              {searchHistory.map((entry) => {
-                const isEditing = editingHistoryId === entry.id;
-                return (
-                  <div
-                    key={entry.id}
-                    className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-[#121212] border border-white/5 hover:border-white/15 transition-colors"
-                  >
-                    {isEditing ? (
-                      <form
-                        onSubmit={(e) => {
-                          e.preventDefault();
-                          handleSaveEditHistory(entry.id);
-                        }}
-                        className="flex items-center gap-2 flex-1 min-w-0"
-                      >
-                        <input
-                          type="text"
-                          value={editingHistoryText}
-                          onChange={(e) => setEditingHistoryText(e.target.value)}
-                          autoFocus
-                          className="flex-1 min-w-0 h-8 px-2.5 rounded-lg bg-[#202020] border border-[var(--sonora-accent)] text-xs text-white focus:outline-none"
-                        />
-                        <button
-                          type="submit"
-                          aria-label="Guardar búsqueda"
-                          className="min-w-[32px] min-h-[32px] flex items-center justify-center rounded-lg bg-[var(--sonora-accent)] text-black"
-                        >
-                          <Check className="w-3.5 h-3.5" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setEditingHistoryId(null)}
-                          aria-label="Cancelar edición"
-                          className="min-w-[32px] min-h-[32px] flex items-center justify-center rounded-lg bg-[#242424] text-zinc-300"
-                        >
-                          <X className="w-3.5 h-3.5" />
-                        </button>
-                      </form>
-                    ) : (
-                      <>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setQuery(entry.query);
-                            executeMultiAppSearch(entry.query, sourceFilter);
-                          }}
-                          className="flex items-center gap-2.5 flex-1 min-w-0 text-left"
-                        >
-                          <History className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
-                          <span className="text-xs font-medium text-zinc-200 truncate">
-                            {entry.query}
-                          </span>
-                        </button>
-                        <div className="flex items-center gap-1 shrink-0">
-                          <button
-                            type="button"
-                            onClick={() => handleStartEditHistory(entry)}
-                            aria-label={`Editar ${entry.query}`}
-                            className="min-w-[32px] min-h-[32px] flex items-center justify-center rounded-lg text-zinc-400 hover:text-white hover:bg-white/10"
-                          >
-                            <Pencil className="w-3.5 h-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteHistoryItem(entry.id)}
-                            aria-label={`Eliminar ${entry.query}`}
-                            className="min-w-[32px] min-h-[32px] flex items-center justify-center rounded-lg text-zinc-400 hover:text-rose-400 hover:bg-white/10"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      </>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-        )}
-
-        {/* Quick suggestions */}
-        {!hasSearchedOnline && (
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="text-xs text-zinc-400">Sugerencias:</span>
-            {QUICK_SEARCHES.map((s) => (
-              <button
-                key={s}
-                type="button"
-                onClick={() => {
-                  setQuery(s);
-                  executeMultiAppSearch(s, sourceFilter);
-                }}
-                className="min-h-[34px] px-3 rounded-lg bg-[#202020] hover:bg-[#2A2A2A] text-xs font-medium text-zinc-200 transition-colors"
-              >
-                {s}
-              </button>
-            ))}
-          </div>
-        )}
-
-        {/* App Selector Tabs */}
-        <div className="flex items-center gap-2 overflow-x-auto no-scrollbar">
-          {SOURCE_TABS.map((tab) => (
-            <button
-              key={tab.id}
-              type="button"
-              onClick={() => handleSourceChange(tab.id)}
-              className={`min-h-[38px] px-4 rounded-full text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
-                sourceFilter === tab.id
-                  ? 'bg-white text-black'
-                  : 'bg-[#202020] text-zinc-300 hover:bg-[#2B2B2B]'
-              }`}
-            >
-              {tab.label}
-            </button>
-          ))}
-        </div>
-      </header>
-
-      {/* Multi-App Search Results with Different Versions of the Same Song Name */}
-      {hasSearchedOnline && (
-        <section className="space-y-4">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div>
-              <h2 className="text-lg font-bold text-white">
-                Opciones y versiones disponibles ({filteredOnline.length})
-              </h2>
-              <p className="text-xs text-zinc-400">
-                Elige la versión exacta (Video Oficial, Audio, En Vivo, Acústico o Pista Completa) para reproducir o descargar.
-              </p>
-            </div>
-
-            <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
-              {(
-                [
-                  { id: 'all', label: 'Todas' },
-                  { id: 'video', label: 'Con Video' },
-                  { id: 'audio', label: 'Solo Audio' },
-                  { id: 'live', label: 'En Vivo / Remix' },
-                  { id: 'direct', label: 'Descarga Directa' },
-                ] as Array<{ id: VersionFilter; label: string }>
-              ).map((vf) => (
+          <form onSubmit={handleSearchSubmit} className="flex-1 flex items-center gap-2 min-w-0">
+            <div className="relative flex-1 min-w-0">
+              <Search className="w-4 h-4 text-zinc-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                ref={searchInputRef}
+                type="search"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder="Busca canciones, artistas, letras, videos o pega un enlace..."
+                className="w-full h-11 pl-10 pr-9 rounded-full bg-[#222222] border border-white/10 text-sm text-white placeholder:text-zinc-400 focus:outline-none focus:border-[var(--sonora-accent)]"
+              />
+              {query && (
                 <button
-                  key={vf.id}
                   type="button"
-                  onClick={() => setVersionFilter(vf.id)}
-                  className={`min-h-[34px] px-3 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
-                    versionFilter === vf.id
-                      ? 'bg-[var(--sonora-accent)] text-black'
-                      : 'bg-[#181818] text-zinc-300 hover:bg-[#242424]'
-                  }`}
+                  onClick={() => setQuery('')}
+                  aria-label="Limpiar búsqueda"
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 w-6 h-6 flex items-center justify-center rounded-full text-zinc-400 hover:text-white"
                 >
-                  {vf.label}
+                  <X className="w-3.5 h-3.5" />
                 </button>
-              ))}
+              )}
             </div>
-          </div>
+            <button
+              type="submit"
+              disabled={searchingOnline || !query.trim()}
+              className="hidden sm:flex min-h-[44px] px-5 rounded-full bg-[var(--sonora-accent)] hover:brightness-110 disabled:opacity-50 text-xs font-bold text-black items-center justify-center gap-1.5 whitespace-nowrap shrink-0"
+            >
+              {searchingOnline ? <Loader2 className="w-4 h-4 animate-spin" /> : <Search className="w-4 h-4" />}
+              <span>Buscar</span>
+            </button>
+          </form>
 
-          {searchingOnline ? (
-            <div className="p-10 rounded-2xl bg-[#181818] flex flex-col items-center justify-center gap-3 text-zinc-300">
-              <Loader2 className="w-6 h-6 animate-spin text-[var(--sonora-accent)]" />
-              <p className="text-sm">Consultando YouTube, Audius, Apple Music, Deezer e Internet Archive...</p>
-            </div>
-          ) : filteredOnline.length === 0 ? (
-            <div className="p-8 rounded-2xl bg-[#181818] text-center space-y-1">
-              <p className="text-sm font-medium text-zinc-200">No se encontraron versiones con este filtro.</p>
-              <p className="text-xs text-zinc-400">Prueba cambiando a "Todas las apps" o busca otro título.</p>
-            </div>
-          ) : (
-            <div className="divide-y divide-white/5 rounded-2xl bg-[#181818] overflow-hidden">
-              {filteredOnline.map((item) => {
-                const active = item.id === currentTrackId;
-                return (
-                  <div
-                    key={item.id}
-                    className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-4 py-3.5 hover:bg-white/5 transition-colors"
+          {/* Audio Mic Search Button */}
+          <button
+            type="button"
+            onClick={isRecording ? stopRecordingAndIdentify : handleStartAudioSearch}
+            disabled={identifyingAudio}
+            aria-label={isRecording ? 'Detener grabación' : 'Buscar canción con micrófono'}
+            title="Buscar con audio"
+            className={`min-w-[44px] min-h-[44px] flex items-center justify-center rounded-full transition-all shrink-0 ${
+              isRecording
+                ? 'bg-rose-500 text-white animate-pulse'
+                : 'bg-[#222222] hover:bg-[#303030] text-[var(--sonora-accent)] border border-white/10'
+            }`}
+          >
+            {identifyingAudio ? (
+              <Loader2 className="w-5 h-5 animate-spin" />
+            ) : isRecording ? (
+              <MicOff className="w-5 h-5" />
+            ) : (
+              <Mic className="w-5 h-5" />
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Salir de pantalla completa"
+            className="hidden sm:flex min-w-[44px] min-h-[44px] items-center justify-center rounded-full text-zinc-400 hover:text-white hover:bg-white/10 shrink-0"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        {/* Mode Switcher Tabs */}
+        <div className="max-w-5xl mx-auto flex items-center gap-2 overflow-x-auto no-scrollbar">
+          {(
+            [
+              { id: 'search', label: 'Todos los resultados', icon: Search },
+              { id: 'albums', label: `Álbumes${albumResults.length > 0 ? ` (${albumResults.length})` : ''}`, icon: Disc3 },
+              { id: 'ai', label: 'Modo IA', icon: Sparkles },
+              { id: 'mix', label: 'Mixes con IA', icon: Wand2 },
+              { id: 'url', label: 'Pegar enlace', icon: Link2 },
+            ] as Array<{ id: SearchPanelMode; label: string; icon: React.ComponentType<{ className?: string }> }>
+          ).map((mode) => {
+            const Icon = mode.icon;
+            const active = panelMode === mode.id;
+            return (
+              <button
+                key={mode.id}
+                type="button"
+                onClick={() => setPanelMode(mode.id)}
+                className={`min-h-[38px] px-4 rounded-full text-xs font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors ${
+                  active
+                    ? mode.id === 'ai' || mode.id === 'mix'
+                      ? 'bg-[var(--sonora-accent)] text-black'
+                      : 'bg-white text-black'
+                    : 'bg-[#1D1D1D] text-zinc-300 hover:bg-[#2A2A2A]'
+                }`}
+              >
+                <Icon className="w-3.5 h-3.5" />
+                <span>{mode.label}</span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Live Audio Recording / Recognition Status Banner */}
+      {(isRecording || identifyingAudio || audioIdError || audioIdResult) && (
+        <div className="shrink-0 bg-[#141414] border-b border-white/10 px-4 py-3">
+          <div className="max-w-5xl mx-auto">
+            {isRecording && (
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex items-center gap-3">
+                  <span className="w-3 h-3 rounded-full bg-rose-500 animate-ping" />
+                  <p className="text-sm font-semibold text-white">
+                    Escuchando audio... ({recordSeconds}s / 7s)
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={stopRecordingAndIdentify}
+                  className="min-h-[34px] px-3.5 rounded-full bg-rose-500 text-xs font-bold text-white"
+                >
+                  Identificar ahora
+                </button>
+              </div>
+            )}
+
+            {identifyingAudio && (
+              <div className="flex items-center gap-2.5 text-sm text-[var(--sonora-accent)]">
+                <Loader2 className="w-4 h-4 animate-spin" />
+                <span>Analizando el sonido con IA para encontrar la canción...</span>
+              </div>
+            )}
+
+            {audioIdError && !isRecording && !identifyingAudio && (
+              <div className="flex items-center justify-between gap-3 text-xs text-rose-300 bg-rose-500/10 border border-rose-500/20 rounded-xl p-3">
+                <span className="flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  {audioIdError}
+                </span>
+                <button type="button" onClick={() => setAudioIdError(null)} className="text-zinc-300">
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            )}
+
+            {audioIdResult && !identifyingAudio && (
+              <div className="rounded-xl bg-[#1C1C1C] border border-[var(--sonora-accent)]/30 p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <p className="text-xs font-bold text-[var(--sonora-accent)]">
+                    {audioIdResult.identified ? 'Canción identificada por audio' : 'Coincidencias cercanas por audio'}
+                  </p>
+                  <p className="text-sm font-bold text-white truncate">
+                    {audioIdResult.title || 'Sin título'} {audioIdResult.artist ? `— ${audioIdResult.artist}` : ''}
+                  </p>
+                  {audioIdResult.lyricsHeard && (
+                    <p className="text-xs text-zinc-400 truncate mt-0.5">
+                      Letra detectada: "{audioIdResult.lyricsHeard}"
+                    </p>
+                  )}
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => executeMultiAppSearch(audioIdResult.searchQuery || `${audioIdResult.title} ${audioIdResult.artist}`, 'all')}
+                    className="min-h-[36px] px-3.5 rounded-lg bg-[var(--sonora-accent)] text-xs font-bold text-black"
                   >
+                    Ver resultados
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAudioIdResult(null)}
+                    className="min-w-[34px] min-h-[34px] flex items-center justify-center rounded-lg text-zinc-400 hover:text-white"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Main Full-Screen Scrollable Body */}
+      <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-5 pb-28">
+        <div className="max-w-5xl mx-auto space-y-6">
+          {/* --- MODE 1: FULL-SCREEN MULTI-SOURCE SEARCH --- */}
+          {panelMode === 'search' && (
+            <>
+              {/* Source Tabs */}
+              <div className="flex items-center gap-2 overflow-x-auto no-scrollbar">
+                {SOURCE_TABS.map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => handleSourceChange(tab.id)}
+                    className={`min-h-[36px] px-3.5 rounded-full text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                      sourceFilter === tab.id
+                        ? 'bg-white text-black'
+                        : 'bg-[#1D1D1D] text-zinc-300 hover:bg-[#2A2A2A]'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+
+              {/* Search History (Editable & Deletable) */}
+              {!hasSearchedOnline && searchHistory.length > 0 && (
+                <section className="rounded-2xl bg-[#161616] border border-white/10 p-4 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="text-xs font-bold text-zinc-200 flex items-center gap-1.5">
+                      <History className="w-3.5 h-3.5 text-[var(--sonora-accent)]" />
+                      <span>Historial ({searchHistory.length})</span>
+                    </p>
                     <button
                       type="button"
-                      onClick={() => handlePlayOnlineResult(item, item.hasVideo ? 'video' : 'audio')}
-                      className="flex items-center gap-3.5 min-w-0 flex-1 text-left"
+                      onClick={handleClearHistory}
+                      className="text-[11px] font-semibold text-zinc-400 hover:text-rose-400 flex items-center gap-1"
                     >
-                      <img
-                        src={item.coverUrl || COVER_SOLAR}
-                        alt={item.title}
-                        referrerPolicy="no-referrer"
-                        className="w-14 h-14 rounded-lg object-cover bg-[#242424] shrink-0"
-                      />
-                      <div className="min-w-0">
-                        <p className={`text-sm font-bold truncate ${active ? 'text-[var(--sonora-accent)]' : 'text-white'}`}>
-                          {item.title}
-                        </p>
-                        <p className="text-xs text-zinc-300 truncate mt-0.5">
-                          {item.artist} <span aria-hidden="true">·</span> {item.sourceApp}{' '}
-                          <span aria-hidden="true">·</span> {item.versionLabel}
-                        </p>
-                        <p className="text-[11px] text-zinc-400 mt-0.5 tabular-nums">
-                          {item.duration > 0 ? `${formatTime(item.duration)} · ` : ''}
-                          {item.maxQualityLabel}
-                          {item.isFullTrack ? ' · Canción completa' : ' · Avance oficial'}
+                      <Trash2 className="w-3 h-3" />
+                      <span>Borrar todo</span>
+                    </button>
+                  </div>
+                  <div className="space-y-1.5 max-h-56 overflow-y-auto">
+                    {searchHistory.map((entry) => {
+                      const isEditing = editingHistoryId === entry.id;
+                      return (
+                        <div
+                          key={entry.id}
+                          className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-[#111111] border border-white/5"
+                        >
+                          {isEditing ? (
+                            <form
+                              onSubmit={(e) => {
+                                e.preventDefault();
+                                handleSaveEditHistory(entry.id);
+                              }}
+                              className="flex items-center gap-2 flex-1 min-w-0"
+                            >
+                              <input
+                                type="text"
+                                value={editingHistoryText}
+                                onChange={(e) => setEditingHistoryText(e.target.value)}
+                                autoFocus
+                                className="flex-1 min-w-0 h-8 px-2.5 rounded-lg bg-[#222222] border border-[var(--sonora-accent)] text-xs text-white focus:outline-none"
+                              />
+                              <button
+                                type="submit"
+                                aria-label="Guardar"
+                                className="min-w-[32px] min-h-[32px] flex items-center justify-center rounded-lg bg-[var(--sonora-accent)] text-black"
+                              >
+                                <Check className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setEditingHistoryId(null)}
+                                aria-label="Cancelar"
+                                className="min-w-[32px] min-h-[32px] flex items-center justify-center rounded-lg bg-[#252525] text-zinc-300"
+                              >
+                                <X className="w-3.5 h-3.5" />
+                              </button>
+                            </form>
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => executeMultiAppSearch(entry.query, sourceFilter)}
+                                className="flex items-center gap-2.5 flex-1 min-w-0 text-left"
+                              >
+                                <History className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+                                <span className="text-xs font-medium text-zinc-200 truncate">
+                                  {entry.query}
+                                </span>
+                              </button>
+                              <div className="flex items-center gap-1 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => handleStartEditHistory(entry)}
+                                  aria-label={`Editar ${entry.query}`}
+                                  className="min-w-[32px] min-h-[32px] flex items-center justify-center rounded-lg text-zinc-400 hover:text-white hover:bg-white/10"
+                                >
+                                  <Pencil className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteHistoryItem(entry.id)}
+                                  aria-label={`Eliminar ${entry.query}`}
+                                  className="min-w-[32px] min-h-[32px] flex items-center justify-center rounded-lg text-zinc-400 hover:text-rose-400 hover:bg-white/10"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            </>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </section>
+              )}
+
+              {/* Quick Suggestions & Shortcut Actions when idle */}
+              {!hasSearchedOnline && (
+                <section className="space-y-4">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <button
+                      type="button"
+                      onClick={() => setPanelMode('ai')}
+                      className="p-4 rounded-2xl bg-gradient-to-br from-[#1DB954]/20 to-[#181818] border border-[#1DB954]/30 text-left hover:border-[#1DB954]/60 transition-colors flex items-start gap-3"
+                    >
+                      <div className="w-10 h-10 rounded-xl bg-[var(--sonora-accent)] text-black flex items-center justify-center shrink-0">
+                        <Sparkles className="w-5 h-5" />
+                      </div>
+                      <div>
+                        <p className="text-sm font-bold text-white">Buscar con Modo IA</p>
+                        <p className="text-xs text-zinc-300 mt-0.5">
+                          Describe una canción, letra o estado de ánimo y la IA la encuentra por ti.
                         </p>
                       </div>
                     </button>
 
-                    <div className="flex items-center gap-2 shrink-0 pl-16 sm:pl-0">
-                      <button
-                        type="button"
-                        onClick={() => handlePlayOnlineResult(item, 'audio')}
-                        className="min-h-[38px] px-3 rounded-lg bg-[#242424] hover:bg-[#303030] text-xs font-semibold text-white flex items-center gap-1.5"
-                      >
-                        <Play className="w-3.5 h-3.5 fill-current" />
-                        <span>Audio</span>
-                      </button>
-                      {item.hasVideo && (
-                        <button
-                          type="button"
-                          onClick={() => handlePlayOnlineResult(item, 'video')}
-                          className="min-h-[38px] px-3 rounded-lg bg-[#242424] hover:bg-[#303030] text-xs font-semibold text-white flex items-center gap-1.5"
-                        >
-                          <Video className="w-3.5 h-3.5" />
-                          <span>Video</span>
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => handleDownloadOnlineResult(item)}
-                        className="min-h-[38px] px-3.5 rounded-lg bg-[var(--sonora-accent)] hover:brightness-110 text-xs font-bold text-black flex items-center gap-1.5"
-                      >
-                        <Download className="w-3.5 h-3.5" />
-                        <span>Descargar</span>
-                      </button>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </section>
-      )}
-
-      {/* Direct Link / HLS Downloader Card */}
-      <section className="rounded-2xl bg-[#181818] border border-white/10 p-5 space-y-4">
-        <div className="flex items-start gap-3">
-          <div className="w-10 h-10 rounded-xl bg-[#242424] flex items-center justify-center text-[var(--sonora-accent)] shrink-0">
-            <Link2 className="w-5 h-5" />
-          </div>
-          <div>
-            <h2 className="text-base font-bold text-white">Pegar enlace directo de audio o video (HTTP / HLS .m3u8)</h2>
-            <p className="text-xs text-zinc-400 mt-0.5">
-              Analiza cualquier enlace directo y descárgalo convertido en MP3 hasta 320 kbps o Video MP4 hasta 1080p.
-            </p>
-          </div>
-        </div>
-
-        <form onSubmit={handleProbeUrl} className="flex flex-col sm:flex-row gap-2.5">
-          <input
-            type="url"
-            value={urlInput}
-            onChange={(e) => setUrlInput(e.target.value)}
-            placeholder="https://ejemplo.com/cancion.mp3 o video.mp4 o stream.m3u8"
-            className="flex-1 h-12 px-4 rounded-xl bg-[#121212] border border-white/10 text-sm text-white placeholder:text-zinc-500 focus:outline-none focus:border-[var(--sonora-accent)]"
-          />
-          <button
-            type="submit"
-            disabled={probing || !urlInput.trim()}
-            className="min-h-[48px] px-5 rounded-xl bg-[#282828] hover:bg-[#343434] disabled:opacity-50 text-sm font-bold text-white flex items-center justify-center gap-2 transition-all whitespace-nowrap shrink-0"
-          >
-            {probing ? <Loader2 className="w-4 h-4 animate-spin" /> : <Link2 className="w-4 h-4" />}
-            <span>{probing ? 'Analizando...' : 'Analizar enlace'}</span>
-          </button>
-        </form>
-
-        {probeError && <p className="text-xs text-rose-400">{probeError}</p>}
-
-        {probeResult && (
-          <div className="p-4 rounded-xl bg-[#121212] border border-white/10 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-            <div className="min-w-0">
-              <p className="text-sm font-bold text-white truncate">
-                {probeResult.title || probeResult.filename}
-              </p>
-              <p className="text-xs text-zinc-400 mt-0.5 tabular-nums">
-                {probeResult.isYoutube
-                  ? `YouTube Video · ${probeResult.artist || 'YouTube'}`
-                  : `${probeResult.isVideo ? 'Video + Audio' : 'Audio'} · ${probeResult.contentType}`}
-                {probeResult.contentLength
-                  ? ` · ${(probeResult.contentLength / (1024 * 1024)).toFixed(2)} MB`
-                  : ''}
-              </p>
-            </div>
-
-            <div className="flex items-center gap-2 shrink-0">
-              <button
-                type="button"
-                onClick={() => {
-                  if (probeResult.isYoutube && probeResult.youtubeId) {
-                    onAddExternalTrack(
-                      {
-                        id: `yt-${probeResult.youtubeId}`,
-                        title: probeResult.title || 'Video de YouTube',
-                        artist: probeResult.artist || 'YouTube',
-                        album: 'YouTube',
-                        year: new Date().getFullYear(),
-                        duration: 0,
-                        genre: 'YouTube',
-                        coverUrl: probeResult.coverUrl || COVER_SOLAR,
-                        accentColor: '#1DB954',
-                        audioUrl: '',
-                        youtubeId: probeResult.youtubeId,
-                        sourceApp: 'YouTube',
-                        hasVideo: true,
-                        format: '1080p HD / MP3 320k',
-                        isDownloaded: false,
-                        sourceUrl: probeResult.url,
-                        addedAt: Date.now(),
-                      },
-                      true,
-                      'video'
-                    );
-                    return;
-                  }
-                  const playableUrl = isLocalWebviewWithoutBackend()
-                    ? probeResult.url
-                    : `/api/proxy?url=${encodeURIComponent(probeResult.url)}`;
-                  onAddExternalTrack(
-                    {
-                      id: `ext-${Date.now()}`,
-                      title: probeResult.filename.replace(/\.[^.]+$/, '') || 'Enlace multimedia',
-                      artist: new URL(probeResult.url).hostname,
-                      album: 'Enlace directo',
-                      year: new Date().getFullYear(),
-                      duration: 0,
-                      genre: probeResult.isVideo ? 'Video' : 'Audio',
-                      coverUrl: COVER_SOLAR,
-                      accentColor: '#1DB954',
-                      audioUrl: playableUrl,
-                      videoUrl: probeResult.isVideo ? playableUrl : undefined,
-                      hasVideo: probeResult.isVideo,
-                      isHls: probeResult.isHls,
-                      format: probeResult.isHls ? 'HLS M3U8' : probeResult.isVideo ? 'MP4' : 'Audio HTTP',
-                      sizeBytes: probeResult.contentLength || undefined,
-                      isDownloaded: false,
-                      sourceUrl: probeResult.url,
-                      addedAt: Date.now(),
-                    },
-                    true,
-                    probeResult.isVideo ? 'video' : 'audio'
-                  );
-                }}
-                className="min-h-[40px] px-4 rounded-xl bg-[#242424] hover:bg-[#303030] text-xs font-semibold text-white flex items-center gap-1.5"
-              >
-                <Play className="w-3.5 h-3.5 fill-current" />
-                <span>Reproducir</span>
-              </button>
-              <button
-                type="button"
-                onClick={() =>
-                  onOpenDownload(
-                    probeResult.isYoutube && probeResult.youtubeId
-                      ? {
-                          mediaId: `yt-${probeResult.youtubeId}`,
-                          url: '',
-                          youtubeId: probeResult.youtubeId,
-                          sourceApp: 'YouTube',
-                          title: probeResult.title || 'Video de YouTube',
-                          artist: probeResult.artist || 'YouTube',
-                          coverUrl: probeResult.coverUrl || COVER_SOLAR,
-                          hasVideo: true,
-                        }
-                      : {
-                          url: probeResult.url,
-                          title: probeResult.filename.replace(/\.[^.]+$/, '') || 'Descarga directa',
-                          artist: new URL(probeResult.url).hostname,
-                          coverUrl: COVER_SOLAR,
-                          hasVideo: probeResult.isVideo,
-                          sizeBytes: probeResult.contentLength || undefined,
-                        }
-                  )
-                }
-                className="min-h-[40px] px-4 rounded-xl bg-[var(--sonora-accent)] text-xs font-bold text-black flex items-center gap-1.5"
-              >
-                <Download className="w-3.5 h-3.5" />
-                <span>Descargar MP3 / MP4</span>
-              </button>
-            </div>
-          </div>
-        )}
-      </section>
-
-      {/* Local Library / Studio Catalog Matches */}
-      <section className="space-y-3">
-        <div className="flex items-center justify-between">
-          <h2 className="text-base font-bold text-white flex items-center gap-2">
-            <Disc3 className="w-4 h-4 text-[var(--sonora-accent)]" />
-            <span>En tu biblioteca y catálogo local</span>
-          </h2>
-          <span className="text-xs text-zinc-400 tabular-nums">{localMatches.length} pistas</span>
-        </div>
-
-        <div className="divide-y divide-white/5 rounded-2xl bg-[#181818] overflow-hidden">
-          {localMatches.map((track) => {
-            const active = track.id === currentTrackId;
-            return (
-              <div
-                key={track.id}
-                className="flex items-center justify-between gap-3 px-4 py-3 hover:bg-white/5 transition-colors"
-              >
-                <button
-                  type="button"
-                  onClick={() => onPlayTrack(track, 'audio')}
-                  className="flex items-center gap-3.5 min-w-0 flex-1 text-left"
-                >
-                  <img
-                    src={track.coverUrl}
-                    alt={track.title}
-                    referrerPolicy="no-referrer"
-                    className="w-12 h-12 rounded-lg object-cover bg-[#242424] shrink-0"
-                  />
-                  <div className="min-w-0">
-                    <p className={`text-sm font-bold truncate ${active ? 'text-[var(--sonora-accent)]' : 'text-white'}`}>
-                      {track.title}
-                    </p>
-                    <p className="text-xs text-zinc-400 truncate mt-0.5">
-                      {track.artist} · {track.genre} · {track.format}
-                    </p>
-                  </div>
-                </button>
-
-                <div className="flex items-center gap-1 shrink-0">
-                  {track.hasVideo && (
                     <button
                       type="button"
-                      onClick={() => onPlayTrack(track, 'video')}
-                      aria-label={`Ver video de ${track.title}`}
-                      className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-lg text-zinc-300 hover:text-white hover:bg-white/10"
+                      onClick={() => setPanelMode('mix')}
+                      className="p-4 rounded-2xl bg-gradient-to-br from-purple-500/20 to-[#181818] border border-purple-500/30 text-left hover:border-purple-400/60 transition-colors flex items-start gap-3"
                     >
-                      <Video className="w-4 h-4" />
+                      <div className="w-10 h-10 rounded-xl bg-purple-500 text-white flex items-center justify-center shrink-0">
+                        <Wand2 className="w-5 h-5" />
+                      </div>
+                      <div>
+                        <p className="text-sm font-bold text-white">Crear Mix con IA</p>
+                        <p className="text-xs text-zinc-300 mt-0.5">
+                          Genera una playlist nueva mezclando canciones que te gustan.
+                        </p>
+                      </div>
                     </button>
+                  </div>
+
+                  <div className="space-y-2">
+                    <p className="text-xs font-semibold text-zinc-400">Búsquedas rápidas</p>
+                    <div className="flex flex-wrap gap-2">
+                      {QUICK_SEARCHES.map((s) => (
+                        <button
+                          key={s}
+                          type="button"
+                          onClick={() => executeMultiAppSearch(s, sourceFilter)}
+                          className="min-h-[38px] px-4 rounded-full bg-[#1C1C1C] hover:bg-[#282828] text-xs font-semibold text-zinc-200 transition-colors"
+                        >
+                          {s}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </section>
+              )}
+
+              {/* Local Library Matches */}
+              {localMatches.length > 0 && (
+                <section className="space-y-2.5">
+                  <h2 className="text-sm font-bold text-zinc-200">
+                    En tu biblioteca ({localMatches.length})
+                  </h2>
+                  <div className="divide-y divide-white/5 rounded-2xl bg-[#161616] overflow-hidden">
+                    {localMatches.map((track) => (
+                      <div
+                        key={track.id}
+                        className="flex items-center justify-between gap-3 px-4 py-3 hover:bg-white/5"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => onPlayTrack(track, track.hasVideo ? 'video' : 'audio')}
+                          className="flex items-center gap-3 min-w-0 flex-1 text-left"
+                        >
+                          <img
+                            src={track.coverUrl || COVER_SOLAR}
+                            alt={track.title}
+                            className="w-12 h-12 rounded-lg object-cover bg-[#242424] shrink-0"
+                          />
+                          <div className="min-w-0">
+                            <p className="text-sm font-bold text-white truncate">{track.title}</p>
+                            <p className="text-xs text-zinc-400 truncate">
+                              {track.artist} · {track.isDownloaded ? 'Offline' : 'Biblioteca'}
+                            </p>
+                          </div>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onPlayTrack(track, 'audio')}
+                          className="min-h-[36px] px-3 rounded-lg bg-[var(--sonora-accent)] text-xs font-bold text-black flex items-center gap-1"
+                        >
+                          <Play className="w-3.5 h-3.5 fill-current" />
+                          <span>Escuchar</span>
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </section>
+              )}
+
+              {/* Matching Albums Strip inside All Results */}
+              {hasSearchedOnline && albumResults.length > 0 && (
+                <section className="space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <h2 className="text-base font-bold text-white flex items-center gap-2">
+                      <Disc3 className="w-4 h-4 text-[var(--sonora-accent)]" />
+                      <span>Álbumes ({albumResults.length})</span>
+                    </h2>
+                    <button
+                      type="button"
+                      onClick={() => setPanelMode('albums')}
+                      className="text-xs font-bold text-[var(--sonora-accent)] hover:underline"
+                    >
+                      Ver todos
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                    {albumResults.slice(0, 4).map((alb) => (
+                      <button
+                        key={alb.id}
+                        type="button"
+                        onClick={() => handleOpenAlbum(alb)}
+                        className="p-2.5 rounded-2xl bg-[#161616] hover:bg-[#222222] border border-white/5 hover:border-white/15 text-left transition-colors space-y-2"
+                      >
+                        <img
+                          src={alb.coverUrl || COVER_SOLAR}
+                          alt={alb.title}
+                          referrerPolicy="no-referrer"
+                          className="w-full aspect-square rounded-xl object-cover bg-[#242424]"
+                        />
+                        <div className="min-w-0">
+                          <p className="text-xs font-bold text-white truncate">{alb.title}</p>
+                          <p className="text-[11px] text-zinc-400 truncate">
+                            {alb.artist}
+                            {alb.year ? ` · ${alb.year}` : ''}
+                          </p>
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                </section>
+              )}
+
+              {/* All Online Multi-Source Results */}
+              {hasSearchedOnline && (
+                <section className="space-y-4">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <h2 className="text-base font-bold text-white">
+                      Todos los resultados ({filteredOnline.length})
+                    </h2>
+                    <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+                      {(
+                        [
+                          { id: 'all', label: 'Todas' },
+                          { id: 'video', label: 'Con Video' },
+                          { id: 'audio', label: 'Solo Audio' },
+                          { id: 'live', label: 'En Vivo / Remix' },
+                          { id: 'direct', label: 'Descarga Directa' },
+                        ] as Array<{ id: VersionFilter; label: string }>
+                      ).map((vf) => (
+                        <button
+                          key={vf.id}
+                          type="button"
+                          onClick={() => setVersionFilter(vf.id)}
+                          className={`min-h-[34px] px-3 rounded-lg text-xs font-semibold whitespace-nowrap shrink-0 ${
+                            versionFilter === vf.id
+                              ? 'bg-[var(--sonora-accent)] text-black'
+                              : 'bg-[#1A1A1A] text-zinc-300 hover:bg-[#262626]'
+                          }`}
+                        >
+                          {vf.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {searchingOnline ? (
+                    <div className="p-12 rounded-2xl bg-[#161616] flex flex-col items-center justify-center gap-3 text-zinc-300">
+                      <Loader2 className="w-7 h-7 animate-spin text-[var(--sonora-accent)]" />
+                      <p className="text-sm text-center">
+                        Buscando en YouTube, Estudio 320k, Audius, Apple Music, Deezer e Internet Archive...
+                      </p>
+                    </div>
+                  ) : filteredOnline.length === 0 ? (
+                    <div className="p-8 rounded-2xl bg-[#161616] text-center space-y-2">
+                      <p className="text-sm font-semibold text-zinc-200">
+                        No encontramos resultados con ese filtro.
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => setPanelMode('ai')}
+                        className="min-h-[40px] px-4 rounded-xl bg-[var(--sonora-accent)] text-xs font-bold text-black inline-flex items-center gap-1.5"
+                      >
+                        <Sparkles className="w-4 h-4" />
+                        <span>Probar con Modo IA</span>
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="divide-y divide-white/5 rounded-2xl bg-[#161616] overflow-hidden">
+                      {filteredOnline.map((item) => {
+                        const active = item.id === currentTrackId;
+                        return (
+                          <div
+                            key={item.id}
+                            className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-4 py-3.5 hover:bg-white/5 transition-colors"
+                          >
+                            <button
+                              type="button"
+                              onClick={() => handlePlayOnlineResult(item, item.hasVideo ? 'video' : 'audio')}
+                              className="flex items-center gap-3.5 min-w-0 flex-1 text-left"
+                            >
+                              <img
+                                src={item.coverUrl || COVER_SOLAR}
+                                alt={item.title}
+                                referrerPolicy="no-referrer"
+                                className="w-14 h-14 rounded-lg object-cover bg-[#242424] shrink-0"
+                              />
+                              <div className="min-w-0">
+                                <p className={`text-sm font-bold truncate ${active ? 'text-[var(--sonora-accent)]' : 'text-white'}`}>
+                                  {item.title}
+                                </p>
+                                <p className="text-xs text-zinc-300 truncate mt-0.5">
+                                  {item.artist} · {item.sourceApp} · {item.versionLabel}
+                                </p>
+                                <p className="text-[11px] text-zinc-400 mt-0.5 tabular-nums">
+                                  {item.duration > 0 ? `${formatTime(item.duration)} · ` : ''}
+                                  {item.maxQualityLabel}
+                                  {item.isFullTrack ? ' · Completa' : ' · Avance'}
+                                </p>
+                              </div>
+                            </button>
+
+                            <div className="flex items-center gap-2 shrink-0 pl-16 sm:pl-0">
+                              <button
+                                type="button"
+                                onClick={() => handlePlayOnlineResult(item, 'audio')}
+                                className="min-h-[38px] px-3 rounded-lg bg-[#242424] hover:bg-[#303030] text-xs font-semibold text-white flex items-center gap-1.5"
+                              >
+                                <Play className="w-3.5 h-3.5 fill-current" />
+                                <span>Audio</span>
+                              </button>
+                              {item.hasVideo && (
+                                <button
+                                  type="button"
+                                  onClick={() => handlePlayOnlineResult(item, 'video')}
+                                  className="min-h-[38px] px-3 rounded-lg bg-[#242424] hover:bg-[#303030] text-xs font-semibold text-white flex items-center gap-1.5"
+                                >
+                                  <Video className="w-3.5 h-3.5" />
+                                  <span>Video</span>
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => handleDownloadOnlineResult(item)}
+                                aria-label={`Descargar ${item.title}`}
+                                className="min-h-[38px] px-3 rounded-lg bg-[var(--sonora-accent)] hover:brightness-110 text-xs font-bold text-black flex items-center gap-1.5"
+                              >
+                                <Download className="w-3.5 h-3.5" />
+                                <span>Bajar</span>
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
                   )}
+                </section>
+              )}
+            </>
+          )}
+
+          {/* --- MODE 2: AI SONG DISCOVERY --- */}
+          {panelMode === 'ai' && (
+            <section className="space-y-5">
+              <div className="rounded-2xl bg-[#161616] border border-white/10 p-5 space-y-4">
+                <div className="flex items-center gap-2.5">
+                  <Sparkles className="w-5 h-5 text-[var(--sonora-accent)]" />
+                  <div>
+                    <h2 className="text-lg font-extrabold text-white">Modo IA para encontrar canciones</h2>
+                    <p className="text-xs text-zinc-400">
+                      Cuéntame una letra que recuerdes, un estilo, una película o cómo te sientes.
+                    </p>
+                  </div>
+                </div>
+
+                <form onSubmit={handleRunAiDiscover} className="flex flex-col sm:flex-row gap-2.5">
+                  <input
+                    type="text"
+                    value={aiPrompt}
+                    onChange={(e) => setAiPrompt(e.target.value)}
+                    placeholder="Ej: canciones tristes en español para manejar de noche..."
+                    className="flex-1 h-12 px-4 rounded-xl bg-[#222222] border border-white/10 text-sm text-white placeholder:text-zinc-400 focus:outline-none focus:border-[var(--sonora-accent)]"
+                  />
                   <button
-                    type="button"
-                    onClick={() =>
-                      onOpenDownload({
-                        mediaId: track.id,
-                        url: track.videoUrl || track.audioUrl,
-                        youtubeId: track.youtubeId,
-                        sourceApp: track.sourceApp,
-                        title: track.title,
-                        artist: track.artist,
-                        album: track.album,
-                        coverUrl: track.coverUrl,
-                        hasVideo: track.hasVideo,
-                        sizeBytes: track.sizeBytes,
-                      })
-                    }
-                    aria-label={`Descargar ${track.title}`}
-                    className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-lg text-zinc-300 hover:text-white hover:bg-white/10"
+                    type="submit"
+                    disabled={aiLoading || !aiPrompt.trim()}
+                    className="min-h-[48px] px-5 rounded-xl bg-[var(--sonora-accent)] hover:brightness-110 disabled:opacity-50 text-sm font-bold text-black flex items-center justify-center gap-2 shrink-0"
                   >
-                    <Download className="w-4 h-4" />
+                    {aiLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
+                    <span>Buscar con IA</span>
                   </button>
+                </form>
+
+                <div className="flex flex-wrap gap-2">
+                  {[
+                    'Canciones parecidas a The Weeknd',
+                    'Reguetón clásico para fiesta',
+                    'Rock tranquilo para estudiar',
+                    'Pop alegre en español',
+                  ].map((idea) => (
+                    <button
+                      key={idea}
+                      type="button"
+                      onClick={() => handleRunAiDiscover(undefined, idea)}
+                      className="min-h-[34px] px-3 rounded-full bg-[#222222] hover:bg-[#2E2E2E] text-xs font-medium text-zinc-200"
+                    >
+                      {idea}
+                    </button>
+                  ))}
                 </div>
               </div>
-            );
-          })}
+
+              {aiError && (
+                <div className="rounded-2xl bg-rose-500/10 border border-rose-500/25 p-4 text-sm text-rose-200 flex items-center gap-2.5">
+                  <AlertCircle className="w-5 h-5 shrink-0" />
+                  <span>{aiError}</span>
+                </div>
+              )}
+
+              {aiResponse && (
+                <div className="space-y-3">
+                  <p className="text-sm text-zinc-200 bg-[#181818] rounded-xl p-3.5 border border-white/10">
+                    {aiResponse.summary}
+                  </p>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    {aiResponse.suggestions.map((s, idx) => (
+                      <div
+                        key={`${s.title}-${idx}`}
+                        className="rounded-2xl bg-[#161616] border border-white/10 p-4 flex flex-col justify-between gap-3"
+                      >
+                        <div>
+                          <p className="text-sm font-bold text-white">{s.title}</p>
+                          <p className="text-xs font-semibold text-[var(--sonora-accent)] mt-0.5">
+                            {s.artist}
+                          </p>
+                          <p className="text-xs text-zinc-400 mt-1.5">{s.reason}</p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handleSearchSuggestion(s)}
+                          className="min-h-[40px] px-4 rounded-xl bg-white/10 hover:bg-[var(--sonora-accent)] hover:text-black text-xs font-bold text-white flex items-center justify-center gap-1.5 transition-colors"
+                        >
+                          <Search className="w-3.5 h-3.5" />
+                          <span>Buscar y escuchar</span>
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </section>
+          )}
+
+          {/* --- MODE 3: AI PERSONALIZED MIX CREATOR --- */}
+          {panelMode === 'mix' && (
+            <section className="space-y-5">
+              <div className="rounded-2xl bg-[#161616] border border-white/10 p-5 space-y-4">
+                <div className="flex items-center gap-2.5">
+                  <Wand2 className="w-5 h-5 text-[var(--sonora-accent)]" />
+                  <div>
+                    <h2 className="text-lg font-extrabold text-white">Crear Mixes con IA</h2>
+                    <p className="text-xs text-zinc-400">
+                      Basado en {likedTracks.length > 0 ? `${likedTracks.length} canciones que te gustan` : `${seedTracks.length} canciones recientes de tu biblioteca`}.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="space-y-2">
+                  <p className="text-xs font-semibold text-zinc-300">Elige el ambiente del mix</p>
+                  <div className="flex flex-wrap gap-2">
+                    {MIX_MOODS.map((m) => (
+                      <button
+                        key={m}
+                        type="button"
+                        onClick={() => setMixMood(m)}
+                        className={`min-h-[38px] px-4 rounded-full text-xs font-bold transition-colors ${
+                          mixMood === m
+                            ? 'bg-[var(--sonora-accent)] text-black'
+                            : 'bg-[#222222] text-zinc-300 hover:bg-[#2F2F2F]'
+                        }`}
+                      >
+                        {m}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <input
+                  type="text"
+                  value={mixCustomPrompt}
+                  onChange={(e) => setMixCustomPrompt(e.target.value)}
+                  placeholder="Opcional: agrega artistas, época o estilo (ej. 2010s, acústico, energía alta)"
+                  className="w-full h-11 px-4 rounded-xl bg-[#222222] border border-white/10 text-sm text-white placeholder:text-zinc-400 focus:outline-none focus:border-[var(--sonora-accent)]"
+                />
+
+                <button
+                  type="button"
+                  onClick={() => handleCreateAiMix(true)}
+                  disabled={mixLoading}
+                  className="w-full min-h-[48px] px-5 rounded-xl bg-[var(--sonora-accent)] hover:brightness-110 disabled:opacity-60 text-sm font-extrabold text-black flex items-center justify-center gap-2"
+                >
+                  {mixLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Wand2 className="w-4 h-4" />}
+                  <span>{mixLoading ? mixStatusText || 'Armando tu mix...' : 'Generar y reproducir Mix IA'}</span>
+                </button>
+              </div>
+
+              {mixError && (
+                <div className="rounded-2xl bg-rose-500/10 border border-rose-500/25 p-4 text-sm text-rose-200 flex items-center gap-2.5">
+                  <AlertCircle className="w-5 h-5 shrink-0" />
+                  <span>{mixError}</span>
+                </div>
+              )}
+
+              {lastMixPreview && (
+                <div className="rounded-2xl bg-[#161616] border border-[var(--sonora-accent)]/30 p-4 space-y-3">
+                  <div className="flex items-start justify-between gap-3">
+                    <div>
+                      <p className="text-xs font-bold text-[var(--sonora-accent)] flex items-center gap-1.5">
+                        <ListMusic className="w-3.5 h-3.5" />
+                        <span>Guardado en Tu Biblioteca</span>
+                      </p>
+                      <h3 className="text-lg font-extrabold text-white mt-0.5">{lastMixPreview.title}</h3>
+                      <p className="text-xs text-zinc-400">{lastMixPreview.description}</p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => onCreateAiMixPlaylist(lastMixPreview.playlist, lastMixPreview.tracks, true)}
+                      className="min-h-[40px] px-4 rounded-xl bg-[var(--sonora-accent)] text-xs font-bold text-black shrink-0"
+                    >
+                      Reproducir
+                    </button>
+                  </div>
+                  <div className="divide-y divide-white/5 rounded-xl bg-[#111111] overflow-hidden">
+                    {lastMixPreview.tracks.map((tr) => (
+                      <div key={tr.id} className="flex items-center gap-3 px-3 py-2.5">
+                        <img
+                          src={tr.coverUrl || COVER_SOLAR}
+                          alt={tr.title}
+                          className="w-10 h-10 rounded-lg object-cover bg-[#222222] shrink-0"
+                        />
+                        <div className="min-w-0 flex-1">
+                          <p className="text-xs font-bold text-white truncate">{tr.title}</p>
+                          <p className="text-[11px] text-zinc-400 truncate">{tr.artist}</p>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </section>
+          )}
+
+          {/* --- MODE 4: DIRECT URL DOWNLOADER --- */}
+          {panelMode === 'url' && (
+            <section className="rounded-2xl bg-[#161616] border border-white/10 p-5 space-y-4">
+              <div className="flex items-center gap-2.5">
+                <Link2 className="w-5 h-5 text-[var(--sonora-accent)]" />
+                <div>
+                  <h2 className="text-lg font-extrabold text-white">Pegar enlace directo o de YouTube</h2>
+                  <p className="text-xs text-zinc-400">
+                    Analiza enlaces MP3, MP4, M4A, HLS (.m3u8) o YouTube para reproducir o descargar.
+                  </p>
+                </div>
+              </div>
+
+              <form onSubmit={handleProbeUrl} className="flex flex-col sm:flex-row gap-2.5">
+                <input
+                  type="url"
+                  value={urlInput}
+                  onChange={(e) => setUrlInput(e.target.value)}
+                  placeholder="https://..."
+                  className="flex-1 h-12 px-4 rounded-xl bg-[#222222] border border-white/10 text-sm text-white placeholder:text-zinc-400 focus:outline-none focus:border-[var(--sonora-accent)]"
+                />
+                <button
+                  type="submit"
+                  disabled={probing || !urlInput.trim()}
+                  className="min-h-[48px] px-5 rounded-xl bg-[var(--sonora-accent)] text-sm font-bold text-black flex items-center justify-center gap-2 disabled:opacity-50"
+                >
+                  {probing ? <Loader2 className="w-4 h-4 animate-spin" /> : <Link2 className="w-4 h-4" />}
+                  <span>Analizar</span>
+                </button>
+              </form>
+
+              {probeError && (
+                <p className="text-xs text-rose-300 bg-rose-500/10 rounded-xl p-3">{probeError}</p>
+              )}
+
+              {probeResult && (
+                <div className="rounded-xl bg-[#111111] border border-white/10 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                  <div className="flex items-center gap-3 min-w-0">
+                    {probeResult.coverUrl ? (
+                      <img
+                        src={probeResult.coverUrl}
+                        alt={probeResult.title || 'Media'}
+                        className="w-14 h-14 rounded-lg object-cover shrink-0"
+                      />
+                    ) : (
+                      <div className="w-14 h-14 rounded-lg bg-[#222222] flex items-center justify-center shrink-0">
+                        <Disc3 className="w-6 h-6 text-[var(--sonora-accent)]" />
+                      </div>
+                    )}
+                    <div className="min-w-0">
+                      <p className="text-sm font-bold text-white truncate">
+                        {probeResult.title || probeResult.filename}
+                      </p>
+                      <p className="text-xs text-zinc-400 truncate">
+                        {probeResult.artist || probeResult.contentType}
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onOpenDownload({
+                          mediaId: `url-${Date.now()}`,
+                          url: probeResult.url,
+                          youtubeId: probeResult.youtubeId,
+                          title: probeResult.title || probeResult.filename,
+                          artist: probeResult.artist || 'Enlace externo',
+                          album: 'Descargas',
+                          coverUrl: probeResult.coverUrl || COVER_SOLAR,
+                          hasVideo: probeResult.isVideo,
+                        });
+                      }}
+                      className="min-h-[40px] px-4 rounded-xl bg-[var(--sonora-accent)] text-xs font-bold text-black flex items-center gap-1.5"
+                    >
+                      <Download className="w-4 h-4" />
+                      <span>Descargar</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+            </section>
+          )}
+
+          {/* --- MODE 5: ALBUMS BROWSE & SELECTIVE / FULL ALBUM DOWNLOAD --- */}
+          {panelMode === 'albums' && (
+            <section className="space-y-5">
+              {selectedAlbum ? (
+                <div className="space-y-4">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedAlbum(null)}
+                    className="inline-flex items-center gap-1.5 text-xs font-bold text-zinc-300 hover:text-white"
+                  >
+                    <ArrowLeft className="w-4 h-4" />
+                    <span>Volver a álbumes</span>
+                  </button>
+
+                  <div className="rounded-2xl bg-[#161616] border border-white/10 p-4 sm:p-5 flex flex-col sm:flex-row gap-4 sm:items-center justify-between">
+                    <div className="flex items-center gap-4 min-w-0">
+                      <img
+                        src={selectedAlbum.coverUrl || COVER_SOLAR}
+                        alt={selectedAlbum.title}
+                        referrerPolicy="no-referrer"
+                        className="w-20 h-20 sm:w-24 sm:h-24 rounded-xl object-cover bg-[#242424] shrink-0"
+                      />
+                      <div className="min-w-0">
+                        <p className="text-[11px] font-bold text-[var(--sonora-accent)]">
+                          {selectedAlbum.sourceLabel}
+                        </p>
+                        <h2 className="text-xl font-extrabold text-white truncate">
+                          {selectedAlbum.title}
+                        </h2>
+                        <p className="text-xs text-zinc-300 truncate mt-0.5">
+                          {selectedAlbum.artist}
+                          {selectedAlbum.year ? ` · ${selectedAlbum.year}` : ''}
+                          {albumTracks.length > 0 ? ` · ${albumTracks.length} canciones` : ''}
+                        </p>
+                      </div>
+                    </div>
+
+                    {albumTracks.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => handleDownloadAlbumSelection(true)}
+                          className="min-h-[42px] px-4 rounded-xl bg-[var(--sonora-accent)] hover:brightness-110 text-xs font-extrabold text-black flex items-center gap-1.5"
+                        >
+                          <Download className="w-4 h-4" />
+                          <span>Descargar álbum completo</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={selectedAlbumTrackIds.size === 0}
+                          onClick={() => handleDownloadAlbumSelection(false)}
+                          className="min-h-[42px] px-4 rounded-xl bg-[#252525] hover:bg-[#323232] disabled:opacity-40 text-xs font-bold text-white flex items-center gap-1.5"
+                        >
+                          <Check className="w-4 h-4 text-[var(--sonora-accent)]" />
+                          <span>Descargar seleccionadas ({selectedAlbumTrackIds.size})</span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  {loadingAlbumTracks ? (
+                    <div className="p-10 rounded-2xl bg-[#161616] flex flex-col items-center gap-2.5 text-zinc-300">
+                      <Loader2 className="w-6 h-6 animate-spin text-[var(--sonora-accent)]" />
+                      <p className="text-xs">Cargando canciones del álbum...</p>
+                    </div>
+                  ) : albumTracks.length === 0 ? (
+                    <div className="p-8 rounded-2xl bg-[#161616] text-center text-sm text-zinc-300">
+                      No se pudieron cargar las pistas de este álbum ahora. Prueba con otro álbum o busca la canción individualmente.
+                    </div>
+                  ) : (
+                    <div className="space-y-2.5">
+                      <div className="flex items-center justify-between gap-2 px-1">
+                        <p className="text-xs text-zinc-400">
+                          Marca las canciones que quieras bajar (o usa "Descargar álbum completo").
+                        </p>
+                        <div className="flex items-center gap-3 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => setSelectedAlbumTrackIds(new Set(albumTracks.map((t) => t.id)))}
+                            className="text-xs font-bold text-[var(--sonora-accent)]"
+                          >
+                            Todas
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setSelectedAlbumTrackIds(new Set())}
+                            className="text-xs font-semibold text-zinc-400 hover:text-white"
+                          >
+                            Ninguna
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="divide-y divide-white/5 rounded-2xl bg-[#161616] overflow-hidden">
+                        {albumTracks.map((tr) => {
+                          const checked = selectedAlbumTrackIds.has(tr.id);
+                          const isCurrent = tr.id === currentTrackId;
+                          return (
+                            <div
+                              key={tr.id}
+                              className="flex items-center justify-between gap-3 px-3.5 py-3 hover:bg-white/5 transition-colors"
+                            >
+                              <div className="flex items-center gap-3 min-w-0 flex-1">
+                                <button
+                                  type="button"
+                                  onClick={() => toggleAlbumTrackSelection(tr.id)}
+                                  aria-label={checked ? `Desmarcar ${tr.title}` : `Marcar ${tr.title}`}
+                                  className={`w-6 h-6 rounded-md border flex items-center justify-center shrink-0 transition-colors ${
+                                    checked
+                                      ? 'bg-[var(--sonora-accent)] border-[var(--sonora-accent)] text-black'
+                                      : 'border-white/25 bg-transparent text-transparent hover:border-white/50'
+                                  }`}
+                                >
+                                  <Check className="w-3.5 h-3.5 stroke-[3]" />
+                                </button>
+                                <span className="text-xs font-mono text-zinc-500 w-5 text-center shrink-0">
+                                  {tr.trackNumber}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    onAddExternalTrack(convertAlbumTrackToMediaItem(tr), true, 'audio')
+                                  }
+                                  className="min-w-0 flex-1 text-left"
+                                >
+                                  <p
+                                    className={`text-sm font-bold truncate ${
+                                      isCurrent ? 'text-[var(--sonora-accent)]' : 'text-white'
+                                    }`}
+                                  >
+                                    {tr.title}
+                                  </p>
+                                  <p className="text-[11px] text-zinc-400 truncate tabular-nums">
+                                    {tr.artist}
+                                    {tr.duration > 0 ? ` · ${formatTime(tr.duration)}` : ''}
+                                    {tr.isFullTrack ? ' · Completa' : ' · Descarga completa auto'}
+                                  </p>
+                                </button>
+                              </div>
+
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    onAddExternalTrack(convertAlbumTrackToMediaItem(tr), true, 'audio')
+                                  }
+                                  aria-label={`Escuchar ${tr.title}`}
+                                  className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg bg-[#242424] hover:bg-[#323232] text-white"
+                                >
+                                  <Play className="w-3.5 h-3.5 fill-current" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    onOpenDownload({
+                                      mediaId: tr.id,
+                                      url: tr.audioUrl,
+                                      sourceApp: tr.sourceApp,
+                                      title: tr.title,
+                                      artist: tr.artist,
+                                      album: tr.album,
+                                      coverUrl: tr.coverUrl || selectedAlbum.coverUrl || COVER_SOLAR,
+                                      hasVideo: false,
+                                      isFullTrack: tr.isFullTrack,
+                                      expectedDuration: tr.duration,
+                                    })
+                                  }
+                                  aria-label={`Descargar ${tr.title}`}
+                                  className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg bg-[var(--sonora-accent)] text-black"
+                                >
+                                  <Download className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="space-y-4">
+                  <div className="flex items-center justify-between">
+                    <h2 className="text-lg font-extrabold text-white">
+                      Álbumes {albumResults.length > 0 ? `(${albumResults.length})` : ''}
+                    </h2>
+                    <p className="text-xs text-zinc-400">
+                      Toca un álbum para descargarlo completo o elegir canciones
+                    </p>
+                  </div>
+
+                  {searchingOnline ? (
+                    <div className="p-10 rounded-2xl bg-[#161616] flex flex-col items-center gap-3 text-zinc-300">
+                      <Loader2 className="w-6 h-6 animate-spin text-[var(--sonora-accent)]" />
+                      <p className="text-xs">Buscando álbumes...</p>
+                    </div>
+                  ) : albumResults.length === 0 ? (
+                    <div className="p-8 rounded-2xl bg-[#161616] text-center space-y-2">
+                      <Disc3 className="w-8 h-8 text-zinc-500 mx-auto" />
+                      <p className="text-sm font-semibold text-zinc-200">
+                        {hasSearchedOnline
+                          ? 'No se encontraron álbumes para esta búsqueda.'
+                          : 'Escribe un artista o nombre de álbum arriba para ver álbumes completos.'}
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3.5">
+                      {albumResults.map((alb) => (
+                        <button
+                          key={alb.id}
+                          type="button"
+                          onClick={() => handleOpenAlbum(alb)}
+                          className="p-3 rounded-2xl bg-[#161616] hover:bg-[#222222] border border-white/5 hover:border-[var(--sonora-accent)]/40 text-left transition-colors space-y-2.5"
+                        >
+                          <img
+                            src={alb.coverUrl || COVER_SOLAR}
+                            alt={alb.title}
+                            referrerPolicy="no-referrer"
+                            className="w-full aspect-square rounded-xl object-cover bg-[#242424]"
+                          />
+                          <div className="min-w-0">
+                            <p className="text-sm font-bold text-white truncate">{alb.title}</p>
+                            <p className="text-xs text-zinc-400 truncate mt-0.5">
+                              {alb.artist}
+                              {alb.year ? ` · ${alb.year}` : ''}
+                            </p>
+                            <p className="text-[11px] font-semibold text-[var(--sonora-accent)] truncate mt-1">
+                              {alb.trackCount > 0 ? `${alb.trackCount} canciones` : alb.sourceLabel}
+                            </p>
+                          </div>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </section>
+          )}
         </div>
-      </section>
+      </div>
     </div>
   );
 };

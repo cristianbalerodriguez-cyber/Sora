@@ -142,11 +142,24 @@ export interface EqualizerSettings {
 
 export type RepeatMode = 'off' | 'all' | 'one';
 
+export interface SearchHistoryEntry {
+  id: string;
+  query: string;
+  timestamp: number;
+}
+
+export type HomeBgType = 'preset' | 'color' | 'image';
+
 export interface AppSettings {
   accentColor: string;
   audioFocusDucking: boolean;
   keepScreenAwakeVideo: boolean;
   autoImportDownloads: boolean;
+  homeBgType: HomeBgType;
+  homeBgPreset: string;
+  homeBgColor: string;
+  homeBgDim: number; // 0 to 85
+  homeBgBlur: number; // 0 to 20
 }
 
 export interface NotificationItem {

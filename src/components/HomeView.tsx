@@ -1,7 +1,16 @@
 import React, { useState } from 'react';
-import { Bell, Clock, Download, Play, Settings, Video } from 'lucide-react';
-import { MediaItem, NotificationItem, Playlist } from '../types/media';
+import { Bell, Clock, Download, Image as ImageIcon, Paintbrush, Play, RotateCcw, Settings, Video, X } from 'lucide-react';
+import { AppSettings, MediaItem, NotificationItem, Playlist } from '../types/media';
 import { PWAInstallButton } from './PWAInstallButton';
+
+export const HOME_BG_PRESETS: Array<{ id: string; name: string; css: string }> = [
+  { id: 'classic', name: 'Negro Clásico', css: 'linear-gradient(180deg, #181818 0%, #121212 45%, #0A0A0A 100%)' },
+  { id: 'emerald', name: 'Verde Sonora', css: 'linear-gradient(160deg, #0D3B26 0%, #121212 55%, #090D0B 100%)' },
+  { id: 'midnight', name: 'Azul Noche', css: 'linear-gradient(160deg, #13294B 0%, #111520 55%, #090B10 100%)' },
+  { id: 'violet', name: 'Púrpura Neón', css: 'linear-gradient(160deg, #321652 0%, #14101C 55%, #09070D 100%)' },
+  { id: 'crimson', name: 'Carmesí', css: 'linear-gradient(160deg, #4A1520 0%, #161012 55%, #0A0708 100%)' },
+  { id: 'ocean', name: 'Océano Oscuro', css: 'linear-gradient(160deg, #0C3A42 0%, #0E1719 55%, #070B0C 100%)' },
+];
 
 interface HomeViewProps {
   tracks: MediaItem[];
@@ -9,6 +18,11 @@ interface HomeViewProps {
   notifications: NotificationItem[];
   currentTrackId?: string;
   isPlaying: boolean;
+  appSettings: AppSettings;
+  customBgImageUrl: string | null;
+  onChangeAppSettings: (next: AppSettings) => void;
+  onUploadBgImage: (file: File) => void;
+  onResetBgImage: () => void;
   onPlayTrack: (track: MediaItem, mode?: 'audio' | 'video') => void;
   onPlayPlaylist: (playlist: Playlist) => void;
   onOpenDownload: (track: MediaItem) => void;
@@ -30,6 +44,11 @@ export const HomeView: React.FC<HomeViewProps> = ({
   notifications,
   currentTrackId,
   isPlaying,
+  appSettings,
+  customBgImageUrl,
+  onChangeAppSettings,
+  onUploadBgImage,
+  onResetBgImage,
   onPlayTrack,
   onPlayPlaylist,
   onOpenDownload,
@@ -39,6 +58,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
 }) => {
   const [showNotifications, setShowNotifications] = useState(false);
   const [showHistory, setShowHistory] = useState(false);
+  const [showBgPicker, setShowBgPicker] = useState(false);
 
   const unreadCount = notifications.filter((n) => !n.read).length;
 
@@ -81,8 +101,25 @@ export const HomeView: React.FC<HomeViewProps> = ({
           <button
             type="button"
             onClick={() => {
+              setShowBgPicker((v) => !v);
+              setShowHistory(false);
+              setShowNotifications(false);
+            }}
+            aria-label="Personalizar fondo de inicio"
+            title="Personalizar fondo"
+            className={`min-w-[44px] min-h-[44px] flex items-center justify-center rounded-full transition-colors ${
+              showBgPicker ? 'bg-white/15 text-[var(--sonora-accent)]' : 'text-zinc-300 hover:text-white hover:bg-white/10'
+            }`}
+          >
+            <Paintbrush className="w-5 h-5" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
               setShowNotifications((v) => !v);
               setShowHistory(false);
+              setShowBgPicker(false);
               onMarkNotificationsRead();
             }}
             aria-label="Notificaciones"
@@ -99,6 +136,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
             onClick={() => {
               setShowHistory((v) => !v);
               setShowNotifications(false);
+              setShowBgPicker(false);
             }}
             aria-label="Historial de reproducción"
             className={`min-w-[44px] min-h-[44px] flex items-center justify-center rounded-full transition-colors ${
@@ -146,6 +184,140 @@ export const HomeView: React.FC<HomeViewProps> = ({
           )}
         </div>
       </header>
+
+      {/* Inline Background Customization Panel */}
+      {showBgPicker && (
+        <section className="rounded-2xl bg-[#181818]/92 backdrop-blur-md border border-white/10 p-4 sm:p-5 space-y-4">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Paintbrush className="w-4 h-4 text-[var(--sonora-accent)]" />
+              <h2 className="text-sm font-bold text-white">Personalizar fondo de inicio</h2>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowBgPicker(false)}
+              aria-label="Cerrar personalización"
+              className="min-w-[34px] min-h-[34px] flex items-center justify-center rounded-full text-zinc-400 hover:text-white hover:bg-white/10"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          <div className="grid grid-cols-3 sm:grid-cols-6 gap-2">
+            {HOME_BG_PRESETS.map((preset) => {
+              const active = appSettings.homeBgType === 'preset' && appSettings.homeBgPreset === preset.id;
+              return (
+                <button
+                  key={preset.id}
+                  type="button"
+                  onClick={() =>
+                    onChangeAppSettings({
+                      ...appSettings,
+                      homeBgType: 'preset',
+                      homeBgPreset: preset.id,
+                    })
+                  }
+                  className={`flex flex-col items-center gap-1.5 p-2 rounded-xl border transition-colors ${
+                    active
+                      ? 'border-[var(--sonora-accent)] bg-white/10'
+                      : 'border-white/10 bg-[#121212] hover:border-white/25'
+                  }`}
+                >
+                  <span
+                    className="w-full h-9 rounded-lg border border-white/10"
+                    style={{ background: preset.css }}
+                  />
+                  <span className="text-[11px] font-medium text-zinc-200 truncate w-full text-center">
+                    {preset.name}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5">
+            <label className="min-h-[42px] px-4 rounded-xl bg-[var(--sonora-accent)] hover:brightness-110 text-xs font-bold text-black inline-flex items-center gap-2 cursor-pointer transition-all">
+              <ImageIcon className="w-4 h-4" />
+              <span>Subir foto o imagen de fondo</span>
+              <input
+                type="file"
+                accept="image/*"
+                className="hidden"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  if (file) {
+                    onUploadBgImage(file);
+                    e.target.value = '';
+                  }
+                }}
+              />
+            </label>
+
+            <label className="min-h-[42px] px-3.5 rounded-xl bg-[#242424] hover:bg-[#303030] border border-white/10 text-xs font-semibold text-white inline-flex items-center gap-2 cursor-pointer">
+              <input
+                type="color"
+                value={appSettings.homeBgColor || '#121212'}
+                onChange={(e) =>
+                  onChangeAppSettings({
+                    ...appSettings,
+                    homeBgType: 'color',
+                    homeBgColor: e.target.value,
+                  })
+                }
+                className="w-5 h-5 rounded cursor-pointer bg-transparent border-0"
+              />
+              <span>Color libre</span>
+            </label>
+
+            <button
+              type="button"
+              onClick={onResetBgImage}
+              className="min-h-[42px] px-3.5 rounded-xl bg-[#242424] hover:bg-[#303030] text-xs font-semibold text-zinc-200 inline-flex items-center gap-1.5"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>Restablecer</span>
+            </button>
+          </div>
+
+          {(appSettings.homeBgType === 'image' && customBgImageUrl) && (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-1">
+              <label className="space-y-1.5">
+                <div className="flex justify-between text-xs text-zinc-300">
+                  <span>Oscuridad (legibilidad)</span>
+                  <span className="font-mono tabular-nums">{appSettings.homeBgDim}%</span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={85}
+                  value={appSettings.homeBgDim}
+                  onChange={(e) =>
+                    onChangeAppSettings({ ...appSettings, homeBgDim: Number(e.target.value) })
+                  }
+                  className="w-full accent-[var(--sonora-accent)]"
+                />
+              </label>
+
+              <label className="space-y-1.5">
+                <div className="flex justify-between text-xs text-zinc-300">
+                  <span>Desenfoque</span>
+                  <span className="font-mono tabular-nums">{appSettings.homeBgBlur}px</span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={20}
+                  value={appSettings.homeBgBlur}
+                  onChange={(e) =>
+                    onChangeAppSettings({ ...appSettings, homeBgBlur: Number(e.target.value) })
+                  }
+                  className="w-full accent-[var(--sonora-accent)]"
+                />
+              </label>
+            </div>
+          )}
+        </section>
+      )}
 
       {/* Inline Listening History Panel when toggled */}
       {showHistory && (

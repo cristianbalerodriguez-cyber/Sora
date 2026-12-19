@@ -182,7 +182,18 @@ export const FormatQualitySheet: React.FC<FormatQualitySheetProps> = ({ item, on
         {resolvingYt && (
           <div className="mb-4 p-3.5 rounded-xl bg-[#121212] border border-white/10 flex items-center gap-3 text-xs text-zinc-300">
             <Loader2 className="w-4 h-4 animate-spin text-[var(--sonora-accent)] shrink-0" />
-            <span>Preparando enlaces de descarga y buscando versiones disponibles de esta canción...</span>
+            <span>Preparando descarga completa de video/audio y buscando la mejor calidad...</span>
+          </div>
+        )}
+
+        {!resolvingYt && (ytDirectAudio || ytDirectVideo) && (
+          <div className="mb-4 p-3.5 rounded-xl bg-[var(--sonora-accent)]/10 border border-[var(--sonora-accent)]/35 flex items-center gap-2.5 text-xs text-[var(--sonora-accent)] font-semibold">
+            <CheckCircle2 className="w-4 h-4 shrink-0" />
+            <span>
+              {mode === 'video' && ytDirectVideo
+                ? 'Video completo MP4 listo para descargar directo en tu teléfono.'
+                : 'Audio completo listo para descargar directo en tu teléfono.'}
+            </span>
           </div>
         )}
 

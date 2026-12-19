@@ -36,6 +36,9 @@ import {
   saveMediaBlob,
   savePlaylists,
   saveTracks,
+  saveKvBlob,
+  getKvBlobUrl,
+  deleteKvBlob,
 } from './services/db';
 import { sonoraDsp } from './services/audioEngine';
 import { isBackendAvailable, resolvePlayableUrl } from './services/clientMediaApi';
@@ -43,11 +46,16 @@ import {
   PermissionState,
   checkMediaDownloadPermissions,
   isLocalWebviewWithoutBackend,
+  isNativeAndroid,
+  nativeDownloadFile,
+  nativeHideMediaNotification,
+  nativeUpdateMediaNotification,
+  onNativeMediaAction,
   requestMediaDownloadPermissions,
   saveBlobToDeviceStorage,
 } from './services/nativeAndroid';
 import { COVER_MIDNIGHT } from './data/catalog';
-import { HomeView } from './components/HomeView';
+import { HOME_BG_PRESETS, HomeView } from './components/HomeView';
 import { SearchAndUrlView } from './components/SearchAndUrlView';
 import { LibraryView } from './components/LibraryView';
 import { DownloadsView } from './components/DownloadsView';
@@ -99,6 +107,7 @@ export default function App() {
   const [vaultItems, setVaultItems] = useState<VaultEntry[]>([]);
   const [vaultBytes, setVaultBytes] = useState<number>(0);
   const [mediaPermission, setMediaPermission] = useState<PermissionState>('prompt');
+  const [customBgImageUrl, setCustomBgImageUrl] = useState<string | null>(null);
 
   const [notifications, setNotifications] = useState<NotificationItem[]>([
     {
@@ -224,7 +233,43 @@ export default function App() {
     refreshStorageStats();
     fetchVault();
     checkMediaDownloadPermissions().then(setMediaPermission);
+    getKvBlobUrl('home_bg_image').then((url) => {
+      if (url) setCustomBgImageUrl(url);
+    });
   }, [refreshStorageStats, fetchVault]);
+
+  const handleUploadBgImage = useCallback(async (file: File) => {
+    try {
+      await saveKvBlob('home_bg_image', file);
+      const url = URL.createObjectURL(file);
+      setCustomBgImageUrl((prev) => {
+        if (prev && prev.startsWith('blob:')) URL.revokeObjectURL(prev);
+        return url;
+      });
+      setAppSettings((prev) => ({
+        ...prev,
+        homeBgType: 'image',
+      }));
+    } catch {
+      // ignore storage failure
+    }
+  }, []);
+
+  const handleResetBgImage = useCallback(async () => {
+    await deleteKvBlob('home_bg_image');
+    setCustomBgImageUrl((prev) => {
+      if (prev && prev.startsWith('blob:')) URL.revokeObjectURL(prev);
+      return null;
+    });
+    setAppSettings((prev) => ({
+      ...prev,
+      homeBgType: 'preset',
+      homeBgPreset: 'classic',
+      homeBgColor: '#121212',
+      homeBgDim: 55,
+      homeBgBlur: 0,
+    }));
+  }, []);
 
   const handleRequestMediaPermissions = useCallback(async () => {
     const next = await requestMediaDownloadPermissions();
@@ -624,6 +669,52 @@ export default function App() {
     }
   }, [currentTrack, isPlaying, handlePrev, handleNext, handleSeek, currentTime, duration]);
 
+  // Native Android lockscreen & notification shade media control card (MediaStyle)
+  const nativeNotifThrottleRef = useRef<number>(0);
+  useEffect(() => {
+    if (!currentTrack || !isNativeAndroid()) return;
+    const now = Date.now();
+    // Throttle position updates slightly while playing so we don't spam the Capacitor bridge
+    if (isPlaying && now - nativeNotifThrottleRef.current < 900) return;
+    nativeNotifThrottleRef.current = now;
+    nativeUpdateMediaNotification({
+      title: currentTrack.title,
+      artist: currentTrack.artist,
+      album: currentTrack.album,
+      coverUrl: currentTrack.coverUrl,
+      isPlaying,
+      isFavorite: Boolean(currentTrack.isFavorite),
+      positionMs: Math.max(0, Math.round(currentTime * 1000)),
+      durationMs: Math.max(0, Math.round((duration || currentTrack.duration || 0) * 1000)),
+    });
+  }, [currentTrack, isPlaying, Math.floor(currentTime), duration]);
+
+  const handleToggleFavoriteRef = useRef<(id: string) => void>(() => {});
+  const handlePrevRef = useRef(handlePrev);
+  handlePrevRef.current = handlePrev;
+  const handleSeekRef = useRef(handleSeek);
+  handleSeekRef.current = handleSeek;
+  const currentTrackIdRef = useRef(currentTrack?.id);
+  currentTrackIdRef.current = currentTrack?.id;
+
+  useEffect(() => {
+    if (!isNativeAndroid()) return;
+    return onNativeMediaAction((ev) => {
+      if (ev.action === 'play') setIsPlaying(true);
+      else if (ev.action === 'pause') setIsPlaying(false);
+      else if (ev.action === 'next') handleNextRef.current();
+      else if (ev.action === 'prev') handlePrevRef.current();
+      else if (ev.action === 'seek' && typeof ev.positionMs === 'number') {
+        handleSeekRef.current(Math.max(0, ev.positionMs / 1000));
+      } else if (ev.action === 'favorite' && currentTrackIdRef.current) {
+        handleToggleFavoriteRef.current(currentTrackIdRef.current);
+      } else if (ev.action === 'close') {
+        setIsPlaying(false);
+        nativeHideMediaNotification();
+      }
+    });
+  }, []);
+
   const handlePlayTrack = useCallback((track: MediaItem, mode: 'audio' | 'video' = 'audio') => {
     sonoraDsp.resume();
     setTracks((prev) =>
@@ -655,6 +746,7 @@ export default function App() {
   const handleToggleFavorite = useCallback((id: string) => {
     setTracks((prev) => prev.map((t) => (t.id === id ? { ...t, isFavorite: !t.isFavorite } : t)));
   }, []);
+  handleToggleFavoriteRef.current = handleToggleFavorite;
 
   const handleSaveMetadata = useCallback((updated: MediaItem) => {
     setTracks((prev) => prev.map((t) => (t.id === updated.id ? updated : t)));
@@ -737,6 +829,90 @@ export default function App() {
         }
 
         const useBackend = await isBackendAvailable();
+
+        // Inside standalone Android APK: use native DownloadManager FIRST for full-length MP3/M4A/MP4 files
+        // of ANY size (zero WebView RAM bloat, zero base64 limit, native progress bar notification!)
+        if (!useBackend && isNativeAndroid() && task.saveToDevice && /^https?:\/\//i.test(rawSource)) {
+          const guessMime =
+            task.mode === 'video'
+              ? 'video/mp4'
+              : rawSource.includes('.mp3')
+                ? 'audio/mpeg'
+                : 'audio/mp4';
+          const nativePath = await nativeDownloadFile({
+            url: rawSource,
+            filename: task.filename,
+            title: task.title,
+            artist: task.artist,
+            mode: task.mode,
+            mimeType: guessMime,
+          });
+          if (nativePath) {
+            setTracks((prev) => {
+              const exists = prev.some((tr) => tr.id === task.mediaId);
+              if (exists) {
+                return prev.map((tr) =>
+                  tr.id === task.mediaId
+                    ? {
+                        ...tr,
+                        isDownloaded: true,
+                        isFullTrack: true,
+                        sourceUrl: rawSource,
+                        audioUrl: tr.audioUrl || rawSource,
+                        videoUrl: task.mode === 'video' ? rawSource : tr.videoUrl,
+                        hasVideo: tr.hasVideo || task.mode === 'video',
+                      }
+                    : tr
+                );
+              }
+              return [
+                {
+                  id: task.mediaId,
+                  title: task.title,
+                  artist: task.artist,
+                  album: 'Descargas',
+                  year: new Date().getFullYear(),
+                  duration: 0,
+                  genre: task.mode === 'video' ? 'Video descargado' : 'Audio descargado',
+                  coverUrl: task.coverUrl,
+                  accentColor: '#1DB954',
+                  audioUrl: rawSource,
+                  videoUrl: task.mode === 'video' ? rawSource : undefined,
+                  hasVideo: task.mode === 'video',
+                  format: `${task.formatLabel} ${task.qualityLabel}`,
+                  isDownloaded: true,
+                  isFullTrack: true,
+                  sourceUrl: rawSource,
+                  addedAt: Date.now(),
+                },
+                ...prev,
+              ];
+            });
+            setDownloadTasks((prev) =>
+              prev.map((t) =>
+                t.id === task.id
+                  ? {
+                      ...t,
+                      status: 'completed',
+                      progress: 100,
+                    }
+                  : t
+              )
+            );
+            setNotifications((prev) => [
+              {
+                id: `dl-${Date.now()}`,
+                title: 'Descarga iniciada en Android',
+                detail: `${task.title} se está guardando completa en ${nativePath}. Revisa la barra de notificaciones.`,
+                timestamp: Date.now(),
+                read: false,
+              },
+              ...prev,
+            ]);
+            return;
+          }
+        }
+
         let resp: Response;
 
         if (useBackend) {
@@ -763,7 +939,6 @@ export default function App() {
             signal: controller.signal,
           });
         } else {
-          // Direct client-side download inside standalone Android APK (works online and saves fully offline!)
           resp = await fetch(rawSource, { signal: controller.signal });
         }
 
@@ -1035,12 +1210,44 @@ export default function App() {
     });
   };
 
+  const activeBgPreset = HOME_BG_PRESETS.find((p) => p.id === appSettings.homeBgPreset) || HOME_BG_PRESETS[0];
+
   return (
-    <div className="min-h-screen bg-[#121212] text-white flex flex-col lg:flex-row">
+    <div className="min-h-screen text-white flex flex-col lg:flex-row relative">
+      {/* Customizable App / Home Background Layer */}
+      <div
+        aria-hidden="true"
+        className="fixed inset-0 z-0 pointer-events-none overflow-hidden"
+        style={
+          appSettings.homeBgType === 'color'
+            ? { backgroundColor: appSettings.homeBgColor || '#121212' }
+            : appSettings.homeBgType === 'preset'
+              ? { background: activeBgPreset.css }
+              : { backgroundColor: '#121212' }
+        }
+      >
+        {appSettings.homeBgType === 'image' && customBgImageUrl && (
+          <>
+            <img
+              src={customBgImageUrl}
+              alt=""
+              className="w-full h-full object-cover scale-105"
+              style={{
+                filter: appSettings.homeBgBlur > 0 ? `blur(${appSettings.homeBgBlur}px)` : undefined,
+              }}
+            />
+            <div
+              className="absolute inset-0 bg-black"
+              style={{ opacity: Math.min(0.9, Math.max(0, appSettings.homeBgDim / 100)) }}
+            />
+          </>
+        )}
+      </div>
+
       <audio ref={audioRef} crossOrigin="anonymous" preload="metadata" />
 
       {/* Desktop Left Sidebar */}
-      <aside className="hidden lg:flex lg:flex-col lg:w-64 lg:fixed lg:inset-y-0 lg:left-0 bg-[#0A0A0A] border-r border-white/10 p-5 pb-28 justify-between">
+      <aside className="hidden lg:flex lg:flex-col lg:w-64 lg:fixed lg:inset-y-0 lg:left-0 lg:z-20 bg-[#0A0A0A]/90 backdrop-blur-md border-r border-white/10 p-5 pb-28 justify-between">
         <div className="space-y-7">
           <div className="flex items-center gap-2.5 px-2">
             <div className="w-8 h-8 rounded-lg bg-[var(--sonora-accent)] flex items-center justify-center text-black">
@@ -1123,7 +1330,7 @@ export default function App() {
       </aside>
 
       {/* Main Scrollable Content Area */}
-      <main className="flex-1 lg:pl-64 min-w-0">
+      <main className="relative z-10 flex-1 lg:pl-64 min-w-0">
         <div className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 pt-4 pb-36 lg:pb-28">
           {activeTab === 'home' && (
             <HomeView
@@ -1132,6 +1339,11 @@ export default function App() {
               notifications={notifications}
               currentTrackId={currentTrack?.id}
               isPlaying={isPlaying}
+              appSettings={appSettings}
+              customBgImageUrl={customBgImageUrl}
+              onChangeAppSettings={setAppSettings}
+              onUploadBgImage={handleUploadBgImage}
+              onResetBgImage={handleResetBgImage}
               onPlayTrack={handlePlayTrack}
               onPlayPlaylist={handlePlayPlaylist}
               onOpenDownload={openDownloadForTrack}

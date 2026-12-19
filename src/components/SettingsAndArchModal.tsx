@@ -15,7 +15,7 @@ import {
 import { ACCENT_COLORS, FLUTTER_ARCHITECTURE_DOCS } from '../data/catalog';
 import { AppSettings } from '../types/media';
 import { usePWAInstall } from '../hooks/usePWAInstall';
-import { PermissionState } from '../services/nativeAndroid';
+import { PermissionState, isNativeAndroid, requestBatteryOptimizationExemption } from '../services/nativeAndroid';
 
 interface SettingsAndArchModalProps {
   open: boolean;
@@ -187,17 +187,27 @@ export const SettingsAndArchModal: React.FC<SettingsAndArchModalProps> = ({
                   </button>
                 </div>
 
-                <div className="p-4 rounded-xl bg-[#121212] border border-white/5 flex items-center justify-between gap-4">
+                <div className="p-4 rounded-xl bg-[#121212] border border-white/5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                   <div className="min-w-0">
                     <p className="text-sm font-medium text-white flex items-center gap-2">
                       <Smartphone className="w-4 h-4 text-zinc-400" />
-                      Controles en pantalla de bloqueo y Bluetooth
+                      Controles fuera de la app (Notificación y pantalla bloqueada)
                     </p>
                     <p className="text-xs text-zinc-400 mt-0.5">
-                      Integrado vía Media Session API para pausa, avance y metadatos del sistema.
+                      Muestra la tarjeta de reproducción con portada, barra de tiempo, favorito, pausa y cierre fuera de Sonora.
                     </p>
                   </div>
-                  <span className="text-xs font-semibold text-[var(--sonora-accent)] shrink-0">Habilitado</span>
+                  {isNativeAndroid() ? (
+                    <button
+                      type="button"
+                      onClick={() => requestBatteryOptimizationExemption()}
+                      className="min-h-[38px] px-3.5 rounded-lg bg-[#242424] hover:bg-[#303030] text-xs font-semibold text-white whitespace-nowrap shrink-0"
+                    >
+                      Sin ahorro de batería
+                    </button>
+                  ) : (
+                    <span className="text-xs font-semibold text-[var(--sonora-accent)] shrink-0">Habilitado</span>
+                  )}
                 </div>
 
                 <label className="p-4 rounded-xl bg-[#121212] border border-white/5 flex items-center justify-between gap-4 cursor-pointer">

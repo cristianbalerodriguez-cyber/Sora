@@ -12,10 +12,13 @@
       "*.ytimg.com",
       "*.saavncdn.com",
       "*.jiosaavn-api-privatecvc2.vercel.app",
+      "*.saavn.sumit.co",
       "*.audius.co",
       "*.apple.com",
       "*.itunes.apple.com",
       "*.archive.org",
+      "*.dailymotion.com",
+      "*.dmcdn.net",
       "*.private.coffee",
       "*.kavin.rocks",
       "*.adminforge.de"

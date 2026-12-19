@@ -1,11 +1,12 @@
 import React, { useState } from 'react';
-import { Download, Link2, Play, Search, Video, Loader2, Disc3 } from 'lucide-react';
-import { MediaItem, MultiSourceResult } from '../types/media';
+import { Download, Link2, Play, Search, Video, Loader2, Disc3, History, Pencil, Trash2, Check, X } from 'lucide-react';
+import { MediaItem, MultiSourceResult, SearchHistoryEntry } from '../types/media';
 import { COVER_SOLAR } from '../data/catalog';
 import { DownloadSheetTarget } from './FormatQualitySheet';
 import { formatTime } from './MiniPlayer';
 import { probeUrlSmart, searchMusicMultiSource } from '../services/clientMediaApi';
 import { isLocalWebviewWithoutBackend } from '../services/nativeAndroid';
+import { loadSearchHistory, saveSearchHistory } from '../services/db';
 
 interface ProbeResult {
   url: string;
@@ -61,6 +62,10 @@ export const SearchAndUrlView: React.FC<SearchAndUrlViewProps> = ({
   const [sourceFilter, setSourceFilter] = useState<SourceAppFilter>('all');
   const [versionFilter, setVersionFilter] = useState<VersionFilter>('all');
 
+  const [searchHistory, setSearchHistory] = useState<SearchHistoryEntry[]>(() => loadSearchHistory());
+  const [editingHistoryId, setEditingHistoryId] = useState<string | null>(null);
+  const [editingHistoryText, setEditingHistoryText] = useState('');
+
   const [onlineResults, setOnlineResults] = useState<MultiSourceResult[]>([]);
   const [searchingOnline, setSearchingOnline] = useState(false);
   const [hasSearchedOnline, setHasSearchedOnline] = useState(false);
@@ -70,9 +75,59 @@ export const SearchAndUrlView: React.FC<SearchAndUrlViewProps> = ({
   const [probeError, setProbeError] = useState<string | null>(null);
   const [probeResult, setProbeResult] = useState<ProbeResult | null>(null);
 
+  const updateHistory = (next: SearchHistoryEntry[]) => {
+    setSearchHistory(next);
+    saveSearchHistory(next);
+  };
+
+  const recordSearchTerm = (term: string) => {
+    const clean = term.trim();
+    if (!clean) return;
+    const filtered = searchHistory.filter((h) => h.query.toLowerCase() !== clean.toLowerCase());
+    const entry: SearchHistoryEntry = {
+      id: `sh-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      query: clean,
+      timestamp: Date.now(),
+    };
+    updateHistory([entry, ...filtered].slice(0, 20));
+  };
+
+  const handleDeleteHistoryItem = (id: string) => {
+    updateHistory(searchHistory.filter((h) => h.id !== id));
+    if (editingHistoryId === id) {
+      setEditingHistoryId(null);
+      setEditingHistoryText('');
+    }
+  };
+
+  const handleClearHistory = () => {
+    updateHistory([]);
+    setEditingHistoryId(null);
+    setEditingHistoryText('');
+  };
+
+  const handleStartEditHistory = (entry: SearchHistoryEntry) => {
+    setEditingHistoryId(entry.id);
+    setEditingHistoryText(entry.query);
+  };
+
+  const handleSaveEditHistory = (id: string) => {
+    const clean = editingHistoryText.trim();
+    if (!clean) {
+      handleDeleteHistoryItem(id);
+      return;
+    }
+    updateHistory(
+      searchHistory.map((h) => (h.id === id ? { ...h, query: clean, timestamp: Date.now() } : h))
+    );
+    setEditingHistoryId(null);
+    setEditingHistoryText('');
+  };
+
   const executeMultiAppSearch = async (searchTerm: string, source: SourceAppFilter = sourceFilter) => {
     const clean = searchTerm.trim();
     if (!clean) return;
+    recordSearchTerm(clean);
     setSearchingOnline(true);
     setHasSearchedOnline(true);
     try {
@@ -226,6 +281,105 @@ export const SearchAndUrlView: React.FC<SearchAndUrlViewProps> = ({
             <span>{searchingOnline ? 'Buscando...' : 'Buscar en apps'}</span>
           </button>
         </form>
+
+        {/* Editable & Deletable Search History */}
+        {searchHistory.length > 0 && (
+          <div className="rounded-2xl bg-[#181818]/90 border border-white/10 p-3.5 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <p className="text-xs font-bold text-zinc-200 flex items-center gap-1.5">
+                <History className="w-3.5 h-3.5 text-[var(--sonora-accent)]" />
+                <span>Historial de búsqueda ({searchHistory.length})</span>
+              </p>
+              <button
+                type="button"
+                onClick={handleClearHistory}
+                className="text-[11px] font-semibold text-zinc-400 hover:text-rose-400 transition-colors flex items-center gap-1"
+              >
+                <Trash2 className="w-3 h-3" />
+                <span>Borrar todo</span>
+              </button>
+            </div>
+
+            <div className="space-y-1.5 max-h-52 overflow-y-auto pr-0.5">
+              {searchHistory.map((entry) => {
+                const isEditing = editingHistoryId === entry.id;
+                return (
+                  <div
+                    key={entry.id}
+                    className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-[#121212] border border-white/5 hover:border-white/15 transition-colors"
+                  >
+                    {isEditing ? (
+                      <form
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          handleSaveEditHistory(entry.id);
+                        }}
+                        className="flex items-center gap-2 flex-1 min-w-0"
+                      >
+                        <input
+                          type="text"
+                          value={editingHistoryText}
+                          onChange={(e) => setEditingHistoryText(e.target.value)}
+                          autoFocus
+                          className="flex-1 min-w-0 h-8 px-2.5 rounded-lg bg-[#202020] border border-[var(--sonora-accent)] text-xs text-white focus:outline-none"
+                        />
+                        <button
+                          type="submit"
+                          aria-label="Guardar búsqueda"
+                          className="min-w-[32px] min-h-[32px] flex items-center justify-center rounded-lg bg-[var(--sonora-accent)] text-black"
+                        >
+                          <Check className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setEditingHistoryId(null)}
+                          aria-label="Cancelar edición"
+                          className="min-w-[32px] min-h-[32px] flex items-center justify-center rounded-lg bg-[#242424] text-zinc-300"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </form>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setQuery(entry.query);
+                            executeMultiAppSearch(entry.query, sourceFilter);
+                          }}
+                          className="flex items-center gap-2.5 flex-1 min-w-0 text-left"
+                        >
+                          <History className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+                          <span className="text-xs font-medium text-zinc-200 truncate">
+                            {entry.query}
+                          </span>
+                        </button>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => handleStartEditHistory(entry)}
+                            aria-label={`Editar ${entry.query}`}
+                            className="min-w-[32px] min-h-[32px] flex items-center justify-center rounded-lg text-zinc-400 hover:text-white hover:bg-white/10"
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteHistoryItem(entry.id)}
+                            aria-label={`Eliminar ${entry.query}`}
+                            className="min-w-[32px] min-h-[32px] flex items-center justify-center rounded-lg text-zinc-400 hover:text-rose-400 hover:bg-white/10"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
         {/* Quick suggestions */}
         {!hasSearchedOnline && (

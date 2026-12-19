@@ -1,5 +1,9 @@
 import { MultiSourceResult } from '../types/media';
-import { isLocalWebviewWithoutBackend } from './nativeAndroid';
+import {
+  fetchWithTimeout,
+  isLocalWebviewWithoutBackend,
+  nativeResolveYoutube,
+} from './nativeAndroid';
 
 let backendAvailableCache: boolean | null = null;
 let lastBackendCheckMs = 0;
@@ -11,13 +15,21 @@ export async function isBackendAvailable(): Promise<boolean> {
     return backendAvailableCache;
   }
   try {
-    const resp = await fetch('/api/health', { signal: AbortSignal.timeout(2000) });
+    const resp = await fetchWithTimeout('/api/health', {}, 2200);
     backendAvailableCache = resp.ok;
   } catch {
     backendAvailableCache = false;
   }
   lastBackendCheckMs = now;
   return backendAvailableCache;
+}
+
+function decodeHtmlEntities(str: string): string {
+  return (str || '')
+    .replace(/&quot;/g, '"')
+    .replace(/&#039;/g, "'")
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, '&');
 }
 
 function classifyYoutubeVersion(title: string): string {
@@ -34,52 +46,142 @@ function classifyYoutubeVersion(title: string): string {
   return 'Versión Original';
 }
 
+/**
+ * Queries two verified live CORS-open JioSaavn mirrors for FULL 320 kbps songs.
+ * Mirror 1: jiosaavn-api-privatecvc2.vercel.app (.link schema)
+ * Mirror 2: saavn.sumit.co (.url schema)
+ */
 async function searchStudioFullClient(q: string): Promise<MultiSourceResult[]> {
-  try {
-    const resp = await fetch(
-      `https://jiosaavn-api-privatecvc2.vercel.app/search/songs?query=${encodeURIComponent(q)}&limit=12`,
-      { signal: AbortSignal.timeout(7000) }
-    );
-    if (!resp.ok) return [];
-    const data = (await resp.json()) as {
-      data?: {
-        results?: Array<{
-          id: string;
-          name?: string;
-          duration?: string | number;
-          primaryArtists?: string;
-          album?: { name?: string };
-          image?: Array<{ link?: string }>;
-          downloadUrl?: Array<{ link?: string }>;
-          url?: string;
-        }>;
-      };
-    };
-    return (data.data?.results || [])
-      .filter((s) => Array.isArray(s.downloadUrl) && s.downloadUrl.length > 0)
-      .map((s) => {
-        const bestAudio = s.downloadUrl![s.downloadUrl!.length - 1]?.link || '';
-        const bestCover = s.image?.[s.image.length - 1]?.link || '';
-        return {
-          id: `studio-${s.id}`,
-          sourceApp: 'Estudio 320k' as const,
-          versionLabel: s.album?.name ? `Álbum · ${s.album.name}` : 'Versión Original Completa',
-          title: (s.name || q).replace(/&quot;/g, '"').replace(/&amp;/g, '&'),
-          artist: (s.primaryArtists || 'Artista').replace(/&amp;/g, '&'),
-          album: (s.album?.name || 'Estudio 320 kbps').replace(/&amp;/g, '&'),
-          duration: Number(s.duration) || 0,
-          coverUrl: bestCover,
-          hasVideo: false,
-          isFullTrack: true,
-          audioStreamUrl: bestAudio,
-          externalPageUrl: s.url,
-          downloadableDirect: true,
-          maxQualityLabel: 'MP3 / M4A 320 kbps',
+  const results: MultiSourceResult[] = [];
+  const seen = new Set<string>();
+
+  const parseAndPush = (
+    id: string,
+    title: string,
+    artist: string,
+    album: string,
+    duration: number,
+    coverUrl: string,
+    audioUrl: string,
+    pageUrl?: string
+  ) => {
+    if (!audioUrl) return;
+    const key = `${title.toLowerCase()}-${artist.toLowerCase()}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    results.push({
+      id: `studio-${id}`,
+      sourceApp: 'Estudio 320k',
+      versionLabel: album ? `Álbum · ${album}` : 'Versión Original Completa',
+      title: decodeHtmlEntities(title),
+      artist: decodeHtmlEntities(artist),
+      album: decodeHtmlEntities(album || 'Estudio 320 kbps'),
+      duration: Number(duration) || 0,
+      coverUrl,
+      hasVideo: false,
+      isFullTrack: true,
+      audioStreamUrl: audioUrl,
+      externalPageUrl: pageUrl,
+      downloadableDirect: true,
+      maxQualityLabel: 'MP3 / M4A 320 kbps',
+    });
+  };
+
+  await Promise.all([
+    // Mirror 1
+    (async () => {
+      try {
+        const resp = await fetchWithTimeout(
+          `https://jiosaavn-api-privatecvc2.vercel.app/search/songs?query=${encodeURIComponent(q)}&limit=10`,
+          {},
+          7500
+        );
+        if (!resp.ok) return;
+        const data = (await resp.json()) as {
+          data?: {
+            results?: Array<{
+              id: string;
+              name?: string;
+              duration?: string | number;
+              primaryArtists?: string;
+              album?: { name?: string };
+              image?: Array<{ link?: string; url?: string }>;
+              downloadUrl?: Array<{ link?: string; url?: string }>;
+              url?: string;
+            }>;
+          };
         };
-      });
-  } catch {
-    return [];
-  }
+        for (const s of data.data?.results || []) {
+          const dls = s.downloadUrl || [];
+          const bestDl = dls[dls.length - 1];
+          const bestAudio = bestDl?.link || bestDl?.url || '';
+          const imgs = s.image || [];
+          const bestImg = imgs[imgs.length - 1];
+          const bestCover = bestImg?.link || bestImg?.url || '';
+          parseAndPush(
+            s.id,
+            s.name || q,
+            s.primaryArtists || 'Artista',
+            s.album?.name || '',
+            Number(s.duration) || 0,
+            bestCover,
+            bestAudio,
+            s.url
+          );
+        }
+      } catch {
+        // ignore mirror failure
+      }
+    })(),
+    // Mirror 2
+    (async () => {
+      try {
+        const resp = await fetchWithTimeout(
+          `https://saavn.sumit.co/api/search/songs?query=${encodeURIComponent(q)}&limit=10`,
+          {},
+          7500
+        );
+        if (!resp.ok) return;
+        const data = (await resp.json()) as {
+          data?: {
+            results?: Array<{
+              id: string;
+              name?: string;
+              duration?: string | number;
+              artists?: { primary?: Array<{ name?: string }> };
+              album?: { name?: string };
+              image?: Array<{ url?: string; link?: string }>;
+              downloadUrl?: Array<{ url?: string; link?: string }>;
+              url?: string;
+            }>;
+          };
+        };
+        for (const s of data.data?.results || []) {
+          const dls = s.downloadUrl || [];
+          const bestDl = dls[dls.length - 1];
+          const bestAudio = bestDl?.url || bestDl?.link || '';
+          const imgs = s.image || [];
+          const bestImg = imgs[imgs.length - 1];
+          const bestCover = bestImg?.url || bestImg?.link || '';
+          const artistNames = (s.artists?.primary || []).map((a) => a.name).filter(Boolean).join(', ');
+          parseAndPush(
+            s.id,
+            s.name || q,
+            artistNames || 'Artista',
+            s.album?.name || '',
+            Number(s.duration) || 0,
+            bestCover,
+            bestAudio,
+            s.url
+          );
+        }
+      } catch {
+        // ignore mirror failure
+      }
+    })(),
+  ]);
+
+  return results;
 }
 
 async function searchYoutubeViaPipedClient(q: string): Promise<MultiSourceResult[]> {
@@ -90,9 +192,11 @@ async function searchYoutubeViaPipedClient(q: string): Promise<MultiSourceResult
   ];
   for (const base of instances) {
     try {
-      const resp = await fetch(`${base}/search?q=${encodeURIComponent(q)}&filter=videos`, {
-        signal: AbortSignal.timeout(6000),
-      });
+      const resp = await fetchWithTimeout(
+        `${base}/search?q=${encodeURIComponent(q)}&filter=videos`,
+        {},
+        6500
+      );
       if (!resp.ok) continue;
       const data = (await resp.json()) as {
         items?: Array<{
@@ -119,13 +223,13 @@ async function searchYoutubeViaPipedClient(q: string): Promise<MultiSourceResult
           artist: v.uploaderName || 'YouTube',
           album: v.uploadedDate ? `YouTube · ${v.uploadedDate}` : 'YouTube',
           duration: v.duration && v.duration > 0 ? v.duration : 0,
-          coverUrl: v.thumbnail || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
+          coverUrl: `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
           hasVideo: true,
           isFullTrack: true,
           youtubeId: videoId,
           externalPageUrl: `https://www.youtube.com/watch?v=${videoId}`,
-          downloadableDirect: false,
-          maxQualityLabel: '1080p HD / MP3 320k',
+          downloadableDirect: true,
+          maxQualityLabel: 'MP4 HD / M4A Original',
           views: v.views,
         };
       });
@@ -138,9 +242,10 @@ async function searchYoutubeViaPipedClient(q: string): Promise<MultiSourceResult
 
 async function searchAudiusClient(q: string): Promise<MultiSourceResult[]> {
   try {
-    const resp = await fetch(
+    const resp = await fetchWithTimeout(
       `https://discoveryprovider.audius.co/v1/tracks/search?query=${encodeURIComponent(q)}&app_name=Sonora`,
-      { signal: AbortSignal.timeout(6500) }
+      {},
+      6500
     );
     if (!resp.ok) return [];
     const data = (await resp.json()) as {
@@ -177,12 +282,8 @@ async function searchAudiusClient(q: string): Promise<MultiSourceResult[]> {
 async function searchItunesClient(q: string): Promise<MultiSourceResult[]> {
   try {
     const [songsResp, mvResp] = await Promise.all([
-      fetch(`https://itunes.apple.com/search?term=${encodeURIComponent(q)}&entity=song&limit=6`, {
-        signal: AbortSignal.timeout(6500),
-      }),
-      fetch(`https://itunes.apple.com/search?term=${encodeURIComponent(q)}&entity=musicVideo&limit=5`, {
-        signal: AbortSignal.timeout(6500),
-      }),
+      fetchWithTimeout(`https://itunes.apple.com/search?term=${encodeURIComponent(q)}&entity=song&limit=6`, {}, 6500),
+      fetchWithTimeout(`https://itunes.apple.com/search?term=${encodeURIComponent(q)}&entity=musicVideo&limit=5`, {}, 6500),
     ]);
 
     const results: MultiSourceResult[] = [];
@@ -204,7 +305,7 @@ async function searchItunesClient(q: string): Promise<MultiSourceResult[]> {
         results.push({
           id: `itunes-mv-${mv.trackId}`,
           sourceApp: 'Apple Music',
-          versionLabel: 'Videoclip HD',
+          versionLabel: 'Videoclip (Avance 30s)',
           title: mv.trackName || q,
           artist: mv.artistName || 'Apple Music',
           album: mv.collectionName || 'Video Musical',
@@ -216,7 +317,7 @@ async function searchItunesClient(q: string): Promise<MultiSourceResult[]> {
           videoStreamUrl: mv.previewUrl,
           externalPageUrl: mv.trackViewUrl,
           downloadableDirect: true,
-          maxQualityLabel: 'MP4 HD / MP3 320k',
+          maxQualityLabel: 'MP4 HD (30s)',
         });
       }
     }
@@ -239,7 +340,7 @@ async function searchItunesClient(q: string): Promise<MultiSourceResult[]> {
         results.push({
           id: `itunes-song-${s.trackId}`,
           sourceApp: 'Apple Music',
-          versionLabel: 'Audio Estudio (M4A)',
+          versionLabel: 'Avance oficial 30s (M4A)',
           title: s.trackName || q,
           artist: s.artistName || 'Apple Music',
           album: s.collectionName || 'Estudio',
@@ -250,7 +351,7 @@ async function searchItunesClient(q: string): Promise<MultiSourceResult[]> {
           audioStreamUrl: s.previewUrl,
           externalPageUrl: s.trackViewUrl,
           downloadableDirect: true,
-          maxQualityLabel: 'MP3 320k / M4A',
+          maxQualityLabel: 'M4A (30s)',
         });
       }
     }
@@ -264,8 +365,8 @@ async function searchArchiveClient(q: string): Promise<MultiSourceResult[]> {
   try {
     const apiUrl = `https://archive.org/advancedsearch.php?q=${encodeURIComponent(
       `(${q}) AND mediatype:(audio OR movies)`
-    )}&fl[]=identifier,title,creator,mediatype&rows=5&page=1&output=json`;
-    const resp = await fetch(apiUrl, { signal: AbortSignal.timeout(6000) });
+    )}&fl[]=identifier,title,creator,mediatype&rows=6&page=1&output=json`;
+    const resp = await fetchWithTimeout(apiUrl, {}, 6500);
     if (!resp.ok) return [];
     const data = (await resp.json()) as {
       response?: {
@@ -276,9 +377,7 @@ async function searchArchiveClient(q: string): Promise<MultiSourceResult[]> {
     const settled = await Promise.all(
       docs.map(async (doc): Promise<MultiSourceResult | null> => {
         try {
-          const metaResp = await fetch(`https://archive.org/metadata/${doc.identifier}`, {
-            signal: AbortSignal.timeout(4000),
-          });
+          const metaResp = await fetchWithTimeout(`https://archive.org/metadata/${doc.identifier}`, {}, 4500);
           if (!metaResp.ok) return null;
           const meta = (await metaResp.json()) as {
             files?: Array<{ name: string; length?: string }>;
@@ -292,7 +391,7 @@ async function searchArchiveClient(q: string): Promise<MultiSourceResult[]> {
           return {
             id: `archive-${doc.identifier}`,
             sourceApp: 'Internet Archive',
-            versionLabel: videoFile ? 'Video Libre' : 'Audio Libre Completo',
+            versionLabel: videoFile ? 'Video Completo Libre' : 'Audio Completo Libre',
             title: doc.title || doc.identifier,
             artist: Array.isArray(doc.creator) ? doc.creator[0] : doc.creator || 'Internet Archive',
             album: 'Dominio Público / CC',
@@ -306,7 +405,7 @@ async function searchArchiveClient(q: string): Promise<MultiSourceResult[]> {
             videoStreamUrl: videoFile ? fileUrl : undefined,
             externalPageUrl: `https://archive.org/details/${doc.identifier}`,
             downloadableDirect: true,
-            maxQualityLabel: videoFile ? 'MP4 HD / MP3 320k' : 'MP3 / FLAC Original',
+            maxQualityLabel: videoFile ? 'MP4 Completo' : 'MP3 / FLAC Completo',
           };
         } catch {
           return null;
@@ -326,12 +425,12 @@ export async function searchMusicMultiSource(
   const clean = query.trim();
   if (!clean) return [];
 
-  // Prefer Express backend when available (web / dev server)
   if (await isBackendAvailable()) {
     try {
-      const resp = await fetch(
+      const resp = await fetchWithTimeout(
         `/api/search-music?q=${encodeURIComponent(clean)}&source=${encodeURIComponent(source)}`,
-        { signal: AbortSignal.timeout(12000) }
+        {},
+        12000
       );
       if (resp.ok) {
         const data = (await resp.json()) as { results?: MultiSourceResult[] };
@@ -347,8 +446,8 @@ export async function searchMusicMultiSource(
   if (s === 'all' || s === 'studio') tasks.push(searchStudioFullClient(clean));
   if (s === 'all' || s === 'youtube') tasks.push(searchYoutubeViaPipedClient(clean));
   if (s === 'all' || s === 'audius') tasks.push(searchAudiusClient(clean));
-  if (s === 'all' || s === 'itunes' || s === 'apple' || s === 'deezer') tasks.push(searchItunesClient(clean));
   if (s === 'all' || s === 'archive') tasks.push(searchArchiveClient(clean));
+  if (s === 'all' || s === 'itunes' || s === 'apple' || s === 'deezer') tasks.push(searchItunesClient(clean));
 
   const batches = await Promise.all(tasks);
   const combined = batches.flat();
@@ -365,15 +464,38 @@ export async function resolveYoutubeSmart(
   videoId: string,
   title: string,
   artist: string
-): Promise<{ directYoutube: boolean; audioUrl?: string | null; videoUrl?: string | null; alternatives: MultiSourceResult[] }> {
+): Promise<{
+  directYoutube: boolean;
+  audioUrl?: string | null;
+  videoUrl?: string | null;
+  alternatives: MultiSourceResult[];
+}> {
+  // 1. Inside Android APK: try native Java YouTube extractor FIRST from the phone's own IP!
+  //    Returns real full-length direct MP4 video + M4A audio URLs.
+  if (videoId) {
+    const nativeRes = await nativeResolveYoutube(videoId);
+    if (nativeRes && (nativeRes.audioUrl || nativeRes.videoUrl)) {
+      return {
+        directYoutube: true,
+        audioUrl: nativeRes.audioUrl || null,
+        videoUrl: nativeRes.videoUrl || null,
+        alternatives: [],
+      };
+    }
+  }
+
+  // 2. Web / Dev backend
   if (await isBackendAvailable()) {
     try {
-      const resp = await fetch('/api/resolve-youtube', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ videoId, title, artist }),
-        signal: AbortSignal.timeout(12000),
-      });
+      const resp = await fetchWithTimeout(
+        '/api/resolve-youtube',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ videoId, title, artist }),
+        },
+        12000
+      );
       if (resp.ok) {
         const data = await resp.json();
         return {
@@ -384,11 +506,11 @@ export async function resolveYoutubeSmart(
         };
       }
     } catch {
-      // Fall through to client-side resolution (APK)
+      // Fall through to client-side full-track search
     }
   }
 
-  // Client-side direct resolution inside Android APK (works without Express server!)
+  // 3. Fallback: search FULL-LENGTH Studio 320k (two mirrors), Audius & Internet Archive (prioritizing full tracks!)
   const cleanQuery =
     (title || '')
       .replace(/\((official|video|audio|lyrics?|hd|4k|en vivo|live|remastered|feat\.?[^)]*)[^)]*\)/gi, '')
@@ -396,7 +518,7 @@ export async function resolveYoutubeSmart(
       .replace(/[-|]+/g, ' ')
       .trim() || `${artist || ''} ${title || ''}`.trim();
 
-  let [studio, audius, archive, itunes] = await Promise.all([
+  const [studio, audius, archive, itunes] = await Promise.all([
     searchStudioFullClient(cleanQuery),
     searchAudiusClient(cleanQuery),
     searchArchiveClient(cleanQuery),
@@ -407,12 +529,17 @@ export async function resolveYoutubeSmart(
   if (fullTracks.length === 0) {
     const shortQuery = cleanQuery.split(/\s+/).slice(0, 3).join(' ');
     if (shortQuery && shortQuery !== cleanQuery) {
-      const [s2, a2] = await Promise.all([searchStudioFullClient(shortQuery), searchAudiusClient(shortQuery)]);
-      fullTracks = [...s2, ...a2];
+      const [s2, a2, ar2] = await Promise.all([
+        searchStudioFullClient(shortQuery),
+        searchAudiusClient(shortQuery),
+        searchArchiveClient(shortQuery),
+      ]);
+      fullTracks = [...s2, ...a2, ...ar2];
     }
   }
 
-  const alternatives = (fullTracks.length > 0 ? fullTracks : itunes).slice(0, 10);
+  // Always prefer full tracks over 30s previews
+  const alternatives = (fullTracks.length > 0 ? fullTracks : itunes).slice(0, 12);
   return {
     directYoutube: false,
     audioUrl: null,
@@ -439,17 +566,20 @@ export interface ClientProbeResult {
 export async function probeUrlSmart(rawUrl: string): Promise<ClientProbeResult> {
   const clean = rawUrl.trim();
   if (await isBackendAvailable()) {
-    const resp = await fetch('/api/probe', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ url: clean }),
-    });
+    const resp = await fetchWithTimeout(
+      '/api/probe',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: clean }),
+      },
+      10000
+    );
     const data = await resp.json();
     if (!resp.ok) throw new Error(data?.error || 'No se pudo analizar el enlace.');
     return data as ClientProbeResult;
   }
 
-  // Client-side direct probe inside Android APK
   const parsed = new URL(clean);
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new Error('Solo se permiten enlaces HTTP o HTTPS.');
@@ -469,9 +599,10 @@ export async function probeUrlSmart(rawUrl: string): Promise<ClientProbeResult> 
     let ytArtist = 'YouTube';
     const ytCover = `https://i.ytimg.com/vi/${ytId}/hqdefault.jpg`;
     try {
-      const oembed = await fetch(
+      const oembed = await fetchWithTimeout(
         `https://www.youtube.com/oembed?url=${encodeURIComponent(`https://www.youtube.com/watch?v=${ytId}`)}&format=json`,
-        { signal: AbortSignal.timeout(5000) }
+        {},
+        5000
       );
       if (oembed.ok) {
         const meta = (await oembed.json()) as { title?: string; author_name?: string };

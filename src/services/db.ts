@@ -1,4 +1,4 @@
-import { AppSettings, DownloadTask, EqualizerSettings, MediaItem, Playlist } from '../types/media';
+import { AppSettings, DownloadTask, EqualizerSettings, MediaItem, Playlist, SearchHistoryEntry } from '../types/media';
 import { DEFAULT_EQUALIZER_SETTINGS, INITIAL_CATALOG, INITIAL_PLAYLISTS } from '../data/catalog';
 
 const DB_NAME = 'sonora_media_db';
@@ -11,6 +11,7 @@ const LS_PLAYLISTS_KEY = 'sonora_playlists_v1';
 const LS_EQ_KEY = 'sonora_eq_v1';
 const LS_SETTINGS_KEY = 'sonora_settings_v1';
 const LS_DOWNLOADS_KEY = 'sonora_downloads_v1';
+const LS_SEARCH_HISTORY_KEY = 'sonora_search_history_v1';
 
 function openDb(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
@@ -158,6 +159,11 @@ export function loadAppSettings(): AppSettings {
     audioFocusDucking: true,
     keepScreenAwakeVideo: true,
     autoImportDownloads: true,
+    homeBgType: 'preset',
+    homeBgPreset: 'classic',
+    homeBgColor: '#121212',
+    homeBgDim: 55,
+    homeBgBlur: 0,
   };
   try {
     const raw = localStorage.getItem(LS_SETTINGS_KEY);
@@ -191,6 +197,65 @@ export function loadDownloadTasks(): DownloadTask[] {
 export function saveDownloadTasks(tasks: DownloadTask[]): void {
   try {
     localStorage.setItem(LS_DOWNLOADS_KEY, JSON.stringify(tasks));
+  } catch {
+    // Ignore
+  }
+}
+
+export function loadSearchHistory(): SearchHistoryEntry[] {
+  try {
+    const raw = localStorage.getItem(LS_SEARCH_HISTORY_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as SearchHistoryEntry[];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveSearchHistory(entries: SearchHistoryEntry[]): void {
+  try {
+    localStorage.setItem(LS_SEARCH_HISTORY_KEY, JSON.stringify(entries.slice(0, 25)));
+  } catch {
+    // Ignore
+  }
+}
+
+export async function saveKvBlob(key: string, blob: Blob): Promise<void> {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_KV, 'readwrite');
+    tx.objectStore(STORE_KV).put(blob, key);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+export async function getKvBlobUrl(key: string): Promise<string | null> {
+  try {
+    const db = await openDb();
+    const blob: Blob | undefined = await new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE_KV, 'readonly');
+      const req = tx.objectStore(STORE_KV).get(key);
+      req.onsuccess = () => resolve(req.result as Blob | undefined);
+      req.onerror = () => reject(req.error);
+    });
+    if (!blob) return null;
+    return URL.createObjectURL(blob);
+  } catch {
+    return null;
+  }
+}
+
+export async function deleteKvBlob(key: string): Promise<void> {
+  try {
+    const db = await openDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_KV, 'readwrite');
+      tx.objectStore(STORE_KV).delete(key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
   } catch {
     // Ignore
   }

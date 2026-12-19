@@ -109,8 +109,9 @@ interface SonoraNativePlugin {
   requestBatteryExemption?: () => Promise<void>;
   requestAudioPermission?: () => Promise<{ granted?: boolean }>;
   requestAllPermissions?: () => Promise<{ granted?: boolean; missing?: string[] }>;
+  moveToBackground?: () => Promise<void>;
   addListener?: (
-    eventName: 'mediaAction' | 'playbackTick' | 'downloadProgress',
+    eventName: 'mediaAction' | 'playbackTick' | 'downloadProgress' | 'backPressed',
     callback: (event: unknown) => void
   ) => Promise<CapacitorPluginHandle> | CapacitorPluginHandle;
 }
@@ -463,7 +464,7 @@ export function nativeHideMediaNotification(): void {
 }
 
 function addNativeListener<T>(
-  eventName: 'mediaAction' | 'playbackTick' | 'downloadProgress',
+  eventName: 'mediaAction' | 'playbackTick' | 'downloadProgress' | 'backPressed',
   callback: (event: T) => void
 ): () => void {
   const native = getSonoraNative();
@@ -505,6 +506,20 @@ export function onNativePlaybackTick(callback: (event: NativePlaybackTickEvent) 
 
 export function onNativeDownloadProgress(callback: (event: NativeDownloadProgressEvent) => void): () => void {
   return addNativeListener<NativeDownloadProgressEvent>('downloadProgress', callback);
+}
+
+export function onNativeBackPressed(callback: () => void): () => void {
+  return addNativeListener<Record<string, never>>('backPressed', () => callback());
+}
+
+export function nativeMoveToBackground(): void {
+  const native = getSonoraNative();
+  if (!isNativeAndroid() || !native?.moveToBackground) return;
+  try {
+    native.moveToBackground().catch(() => {});
+  } catch {
+    // ignore
+  }
 }
 
 export function requestBatteryOptimizationExemption(): void {

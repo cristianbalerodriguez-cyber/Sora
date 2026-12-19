@@ -5,6 +5,9 @@ on:
   push:
     branches: [ main, master ]
 
+permissions:
+  contents: write
+
 jobs:
   build-apk:
     runs-on: ubuntu-latest
@@ -124,6 +127,7 @@ jobs:
               ('resizeableActivity', 'android:resizeableActivity="true"'),
               ('supportsRtl', 'android:supportsRtl="true"'),
               ('allowBackup', 'android:allowBackup="true"'),
+              ('enableOnBackInvokedCallback', 'android:enableOnBackInvokedCallback="false"'),
           ]
           for key, attr in app_attrs:
               if key not in xml:
@@ -1057,6 +1061,30 @@ jobs:
                       if (error != null) data.put("error", error);
                       instance.notifyListeners("playbackTick", data);
                   } catch (Throwable ignored) {}
+              }
+
+              public static boolean emitBackPressed() {
+                  try {
+                      if (instance == null || instance.getBridge() == null) return false;
+                      instance.notifyListeners("backPressed", new JSObject());
+                      return true;
+                  } catch (Throwable ignored) {
+                      return false;
+                  }
+              }
+
+              @PluginMethod
+              public void moveToBackground(PluginCall call) {
+                  try {
+                      if (getActivity() != null) {
+                          getActivity().runOnUiThread(() -> {
+                              try {
+                                  getActivity().moveTaskToBack(true);
+                              } catch (Throwable ignored) {}
+                          });
+                      }
+                  } catch (Throwable ignored) {}
+                  call.resolve();
               }
 
               @PluginMethod
@@ -2086,6 +2114,19 @@ jobs:
                   } catch (Throwable ignored) {}
                   configureWebView();
                   try {
+                      getOnBackPressedDispatcher().addCallback(this, new androidx.activity.OnBackPressedCallback(true) {
+                          @Override
+                          public void handleOnBackPressed() {
+                              boolean dispatched = SonoraNativePlugin.emitBackPressed();
+                              if (!dispatched) {
+                                  try {
+                                      moveTaskToBack(true);
+                                  } catch (Throwable ignored) {}
+                              }
+                          }
+                      });
+                  } catch (Throwable ignored) {}
+                  try {
                       new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> {
                           if (!isFinishing() && !isDestroyed()) {
                               requestSonoraPermissions();
@@ -2265,8 +2306,28 @@ jobs:
           chmod +x gradlew
           ./gradlew assembleDebug
 
+      - name: Prepare public Sonora.apk file
+        run: |
+          cp android/app/build/outputs/apk/debug/app-debug.apk Sonora.apk
+          ls -lh Sonora.apk
+
       - name: Upload Sonora APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: sonora-android-apk
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          path: Sonora.apk
+
+      - name: Publish public installable APK to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: Sonora APK (Instalable para todos)
+          body: |
+            ## Descarga e instala Sonora en tu teléfono Android
+            1. Toca **`Sonora.apk`** abajo para descargarla.
+            2. Ábrela y acepta **"Instalar aplicaciones desconocidas"** si tu teléfono lo solicita.
+            3. ¡Listo! Funciona en Android 6 a 15 con controles de navegación (botones o gestos de deslizamiento), controles del teléfono y reproducción en segundo plano.
+          files: Sonora.apk
+          make_latest: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

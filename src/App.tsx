@@ -71,6 +71,7 @@ import {
   nativeCancelDownload,
   nativeDownloadFile,
   nativeHideMediaNotification,
+  nativeMoveToBackground,
   nativePauseAudio,
   nativePlayAudio,
   nativeResumeAudio,
@@ -78,6 +79,7 @@ import {
   nativeSetQueue,
   nativeStopAudio,
   nativeUpdateMediaNotification,
+  onNativeBackPressed,
   onNativeDownloadProgress,
   onNativeMediaAction,
   onNativePlaybackTick,
@@ -1655,6 +1657,157 @@ export default function App() {
       offDownload();
     };
   }, []);
+
+  // Universal Android Back button (3-button nav) + edge-swipe back gesture handler (APK + Chrome/Web)
+  const backStateRef = useRef({
+    editingTrack: null as MediaItem | null,
+    downloadTarget: null as DownloadSheetTarget | null,
+    settingsOpen: false,
+    eqOpen: false,
+    fullPlayerOpen: false,
+    detailTrack: null as MediaItem | null,
+    searchOverlayOpen: false,
+    activeTab: 'home' as TabId,
+    isPlaying: false,
+  });
+  backStateRef.current = {
+    editingTrack,
+    downloadTarget,
+    settingsOpen,
+    eqOpen,
+    fullPlayerOpen,
+    detailTrack,
+    searchOverlayOpen,
+    activeTab,
+    isPlaying,
+  };
+  const lastBackExitAttemptRef = useRef<number>(0);
+  const historyGuardPushedRef = useRef<boolean>(false);
+
+  const handleUniversalBack = useCallback((): boolean => {
+    const s = backStateRef.current;
+    if (s.editingTrack) {
+      setEditingTrack(null);
+      return true;
+    }
+    if (s.downloadTarget) {
+      setDownloadTarget(null);
+      return true;
+    }
+    if (s.settingsOpen) {
+      setSettingsOpen(false);
+      return true;
+    }
+    if (s.eqOpen) {
+      setEqOpen(false);
+      return true;
+    }
+    if (s.fullPlayerOpen) {
+      setFullPlayerOpen(false);
+      setFullPlayerOpenLyrics(false);
+      return true;
+    }
+    if (s.detailTrack) {
+      setDetailTrack(null);
+      return true;
+    }
+    if (s.searchOverlayOpen) {
+      setSearchOverlayOpen(false);
+      return true;
+    }
+    if (s.activeTab !== 'home') {
+      setActiveTab('home');
+      return true;
+    }
+    return false;
+  }, []);
+
+  const hasBackLayer = Boolean(
+    editingTrack ||
+      downloadTarget ||
+      settingsOpen ||
+      eqOpen ||
+      fullPlayerOpen ||
+      detailTrack ||
+      searchOverlayOpen ||
+      activeTab !== 'home'
+  );
+
+  // Keep a single guard history entry while inside an overlay/tab (for Chrome & edge-swipe gesture nav)
+  useEffect(() => {
+    if (isNativeAndroid()) return;
+    if (hasBackLayer && !historyGuardPushedRef.current) {
+      try {
+        window.history.pushState({ sonoraLayer: true }, '', window.location.href);
+        historyGuardPushedRef.current = true;
+      } catch {
+        // ignore
+      }
+    }
+  }, [hasBackLayer]);
+
+  useEffect(() => {
+    if (isNativeAndroid()) {
+      const offBack = onNativeBackPressed(() => {
+        const handled = handleUniversalBack();
+        if (handled) {
+          lastBackExitAttemptRef.current = 0;
+          return;
+        }
+        const now = Date.now();
+        if (now - lastBackExitAttemptRef.current < 2200) {
+          lastBackExitAttemptRef.current = 0;
+          nativeMoveToBackground();
+        } else {
+          lastBackExitAttemptRef.current = now;
+          showToast(
+            backStateRef.current.isPlaying
+              ? 'Presiona atrás otra vez para minimizar (la música sigue sonando)'
+              : 'Presiona atrás otra vez para salir'
+          );
+        }
+      });
+      return () => {
+        offBack();
+      };
+    }
+
+    const onPopState = () => {
+      const handled = handleUniversalBack();
+      if (handled) {
+        lastBackExitAttemptRef.current = 0;
+        const s = backStateRef.current;
+        const stillHasAnotherLayer = Boolean(
+          (s.editingTrack ? 1 : 0) +
+            (s.downloadTarget ? 1 : 0) +
+            (s.settingsOpen ? 1 : 0) +
+            (s.eqOpen ? 1 : 0) +
+            (s.fullPlayerOpen ? 1 : 0) +
+            (s.detailTrack ? 1 : 0) +
+            (s.searchOverlayOpen ? 1 : 0) +
+            (s.activeTab !== 'home' ? 1 : 0) >
+            1
+        );
+        if (stillHasAnotherLayer) {
+          try {
+            window.history.pushState({ sonoraLayer: true }, '', window.location.href);
+            historyGuardPushedRef.current = true;
+          } catch {
+            historyGuardPushedRef.current = false;
+          }
+        } else {
+          historyGuardPushedRef.current = false;
+        }
+        return;
+      }
+      historyGuardPushedRef.current = false;
+    };
+
+    window.addEventListener('popstate', onPopState);
+    return () => {
+      window.removeEventListener('popstate', onPopState);
+    };
+  }, [handleUniversalBack, showToast]);
 
   const handlePlayTrack = useCallback((track: MediaItem, mode: 'audio' | 'video' = 'audio') => {
     hasUserPlayedRef.current = true;

@@ -639,11 +639,17 @@ jobs:
               }
 
               private void handleSeek(long posMs) {
-                  curPositionMs = Math.max(0L, posMs);
+                  long safeMax = curDurationMs > 0L ? curDurationMs : Long.MAX_VALUE;
+                  curPositionMs = Math.max(0L, Math.min(posMs, safeMax));
                   if (nativeAudioActive && mediaPlayer != null && playerPrepared) {
                       try {
                           mediaPlayer.seekTo((int) curPositionMs);
-                      } catch (Exception ignored) {}
+                          pendingSeekMs = 0L;
+                      } catch (Exception ignored) {
+                          pendingSeekMs = curPositionMs;
+                      }
+                  } else {
+                      pendingSeekMs = curPositionMs;
                   }
                   updatePlaybackState();
                   SonoraNativePlugin.emitMediaAction("seek", curPositionMs, curTrackId);
@@ -2238,6 +2244,8 @@ jobs:
                           settings.setLoadWithOverviewMode(true);
                           settings.setUseWideViewPort(true);
                           settings.setCacheMode(WebSettings.LOAD_DEFAULT);
+                          settings.setSupportMultipleWindows(false);
+                          settings.setJavaScriptCanOpenWindowsAutomatically(false);
                           if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
                               settings.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
                               CookieManager cm = CookieManager.getInstance();
@@ -2246,6 +2254,40 @@ jobs:
                               cm.setAcceptCookie(false);
                               cm.setAcceptThirdPartyCookies(webView, false);
                           }
+                          webView.setWebViewClient(new com.getcapacitor.BridgeWebViewClient(getBridge()) {
+                              private boolean isExternalYoutubeRedirect(String url) {
+                                  if (url == null || url.isEmpty()) return false;
+                                  String lower = url.toLowerCase();
+                                  if (lower.startsWith("intent:") || lower.startsWith("vnd.youtube:")) return true;
+                                  if (lower.contains("youtube.com/embed/") || lower.contains("youtube-nocookie.com/embed/")) return false;
+                                  return lower.contains("youtube.com/watch")
+                                      || lower.contains("m.youtube.com")
+                                      || lower.contains("youtu.be/")
+                                      || lower.contains("youtube.com/redirect")
+                                      || lower.contains("youtube.com/channel")
+                                      || lower.contains("youtube.com/@");
+                              }
+
+                              @Override
+                              public boolean shouldOverrideUrlLoading(WebView view, android.webkit.WebResourceRequest request) {
+                                  try {
+                                      String url = request != null && request.getUrl() != null ? request.getUrl().toString() : "";
+                                      if (isExternalYoutubeRedirect(url)) {
+                                          return true;
+                                      }
+                                  } catch (Throwable ignored) {}
+                                  return super.shouldOverrideUrlLoading(view, request);
+                              }
+
+                              @Override
+                              @SuppressWarnings("deprecation")
+                              public boolean shouldOverrideUrlLoading(WebView view, String url) {
+                                  if (isExternalYoutubeRedirect(url)) {
+                                      return true;
+                                  }
+                                  return super.shouldOverrideUrlLoading(view, url);
+                              }
+                          });
                       }
                   } catch (Exception ignored) {}
               }

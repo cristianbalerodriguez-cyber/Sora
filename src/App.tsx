@@ -107,6 +107,7 @@ interface YTPlayerInstance {
   seekTo: (seconds: number, allowSeekAhead: boolean) => void;
   getCurrentTime: () => number;
   getDuration: () => number;
+  getIframe?: () => HTMLIFrameElement;
   destroy: () => void;
 }
 
@@ -116,11 +117,13 @@ declare global {
       Player: new (
         el: HTMLElement,
         opts: {
+          host?: string;
           videoId: string;
           playerVars?: Record<string, string | number>;
           events?: {
             onReady?: (e: { target: YTPlayerInstance }) => void;
             onStateChange?: (e: { data: number }) => void;
+            onError?: (e: { data: number }) => void;
           };
         }
       ) => YTPlayerInstance;
@@ -196,6 +199,9 @@ export default function App() {
   const ytPlayerRef = useRef<YTPlayerInstance | null>(null);
   const ytReadyRef = useRef<boolean>(false);
   const ytLoadedIdRef = useRef<string | null>(null);
+  const pendingYtSeekRef = useRef<number | null>(null);
+  const pendingMediaSeekRef = useRef<number | null>(null);
+  const seekingUntilRef = useRef<number>(0);
   const isPlayingRef = useRef<boolean>(isPlaying);
   isPlayingRef.current = isPlaying;
   const hlsRef = useRef<Hls | null>(null);
@@ -694,6 +700,9 @@ export default function App() {
     nativeSwitchPendingRef.current = { trackId: nextTrackId, until: Date.now() + 3500 };
     nativeLoadedTrackIdRef.current = null;
     nativeLoadedUrlRef.current = null;
+    pendingYtSeekRef.current = null;
+    pendingMediaSeekRef.current = null;
+    seekingUntilRef.current = 0;
     audioFallbackTriedRef.current.clear();
 
     if (hlsRef.current) {
@@ -801,29 +810,61 @@ export default function App() {
 
   const handleSeek = useCallback(
     (seconds: number) => {
+      const safeMax = Number.isFinite(duration) && duration > 0
+        ? duration
+        : currentTrack?.duration && currentTrack.duration > 0
+          ? currentTrack.duration
+          : Number.MAX_SAFE_INTEGER;
+      const clamped = Math.max(0, Math.min(seconds, safeMax));
+      seekingUntilRef.current = Date.now() + 650;
+      setCurrentTime(clamped);
+
       if (isNativeAudioActiveRef.current) {
-        nativeSeekAudio(seconds * 1000);
-        setCurrentTime(seconds);
+        nativeSeekAudio(Math.round(clamped * 1000));
         return;
       }
-      if (isYoutubePlayback && ytPlayerRef.current && ytReadyRef.current) {
-        if (typeof ytPlayerRef.current.seekTo === 'function') ytPlayerRef.current.seekTo(seconds, true);
-        setCurrentTime(seconds);
+      if (isYoutubePlayback) {
+        if (ytPlayerRef.current && ytReadyRef.current && typeof ytPlayerRef.current.seekTo === 'function') {
+          try {
+            ytPlayerRef.current.seekTo(clamped, true);
+            pendingYtSeekRef.current = null;
+          } catch {
+            pendingYtSeekRef.current = clamped;
+          }
+        } else {
+          pendingYtSeekRef.current = clamped;
+        }
         return;
       }
       const el = getActiveMediaElement();
       if (el) {
-        el.currentTime = seconds;
-        setCurrentTime(seconds);
+        if (el.readyState >= 1) {
+          try {
+            const elDur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : clamped;
+            el.currentTime = Math.max(0, Math.min(clamped, elDur));
+            pendingMediaSeekRef.current = null;
+          } catch {
+            pendingMediaSeekRef.current = clamped;
+          }
+        } else {
+          pendingMediaSeekRef.current = clamped;
+        }
       }
     },
-    [isYoutubePlayback, getActiveMediaElement]
+    [isYoutubePlayback, getActiveMediaElement, duration, currentTrack?.duration]
   );
 
   const handleNextRef = useRef(handleNext);
   handleNextRef.current = handleNext;
+  const currentTrackRef = useRef(currentTrack);
+  currentTrackRef.current = currentTrack;
+  const playerModeRef = useRef(playerMode);
+  playerModeRef.current = playerMode;
+  const tryResolveTrackStreamRef = useRef<
+    ((track: MediaItem, mode: 'audio' | 'video', reqId: number, failedUrl?: string) => Promise<void>) | null
+  >(null);
 
-  // YouTube IFrame Player API controller
+  // YouTube IFrame Player API controller (strictly embedded inside Sonora, never opens external YouTube app)
   useEffect(() => {
     if (!isYoutubePlayback || !currentTrack?.youtubeId) {
       if (ytPlayerRef.current && ytReadyRef.current && typeof ytPlayerRef.current.pauseVideo === 'function') {
@@ -843,21 +884,46 @@ export default function App() {
       if (!ytPlayerRef.current) {
         ytReadyRef.current = false;
         ytLoadedIdRef.current = ytId;
+        const playerVars: Record<string, string | number> = {
+          autoplay: isPlayingRef.current ? 1 : 0,
+          controls: 1,
+          enablejsapi: 1,
+          modestbranding: 1,
+          rel: 0,
+          playsinline: 1,
+          fs: 1,
+          iv_load_policy: 3,
+        };
+        if (typeof window !== 'undefined' && /^https?:\/\//i.test(window.location.origin)) {
+          playerVars.origin = window.location.origin;
+        }
         ytPlayerRef.current = new window.YT.Player(ytContainerRef.current, {
+          host: 'https://www.youtube-nocookie.com',
           videoId: ytId,
-          playerVars: {
-            autoplay: isPlayingRef.current ? 1 : 0,
-            controls: 1,
-            modestbranding: 1,
-            rel: 0,
-            playsinline: 1,
-          },
+          playerVars,
           events: {
             onReady: (ev) => {
               ytReadyRef.current = true;
+              try {
+                const iframe = typeof ev.target.getIframe === 'function' ? ev.target.getIframe() : null;
+                if (iframe) {
+                  iframe.setAttribute('referrerpolicy', 'strict-origin-when-cross-origin');
+                  iframe.setAttribute('allow', 'autoplay; encrypted-media; picture-in-picture; fullscreen');
+                }
+              } catch {
+                // ignore
+              }
               const desiredId = ytLoadedIdRef.current;
               if (desiredId && desiredId !== ytId && typeof ev.target.loadVideoById === 'function') {
                 ev.target.loadVideoById(desiredId);
+              }
+              if (pendingYtSeekRef.current !== null && typeof ev.target.seekTo === 'function') {
+                try {
+                  ev.target.seekTo(pendingYtSeekRef.current, true);
+                } catch {
+                  // ignore
+                }
+                pendingYtSeekRef.current = null;
               }
               if (isPlayingRef.current && typeof ev.target.playVideo === 'function') {
                 ev.target.playVideo();
@@ -873,6 +939,17 @@ export default function App() {
               if (ev.data === 2) setIsPlaying(false);
               if (ev.data === 0) handleNextRef.current();
             },
+            onError: () => {
+              // If YouTube embed fails (e.g. Error 100/101/150/153 on APK), automatically resolve direct MP4/audio inside Sonora!
+              const tr = currentTrackRef.current;
+              if (tr && tryResolveTrackStreamRef.current) {
+                tryResolveTrackStreamRef.current(
+                  tr,
+                  playerModeRef.current === 'video' ? 'video' : 'audio',
+                  playRequestIdRef.current
+                );
+              }
+            },
           },
         });
       } else {
@@ -884,6 +961,14 @@ export default function App() {
         if (ytLoadedIdRef.current !== ytId && typeof player.loadVideoById === 'function') {
           ytLoadedIdRef.current = ytId;
           player.loadVideoById(ytId);
+        }
+        if (pendingYtSeekRef.current !== null && typeof player.seekTo === 'function') {
+          try {
+            player.seekTo(pendingYtSeekRef.current, true);
+          } catch {
+            // ignore
+          }
+          pendingYtSeekRef.current = null;
         }
         if (isPlaying) {
           if (typeof player.playVideo === 'function') player.playVideo();
@@ -914,9 +999,9 @@ export default function App() {
       if (!player || typeof player.getCurrentTime !== 'function') return;
       const t = player.getCurrentTime();
       const d = player.getDuration();
-      if (Number.isFinite(t)) setCurrentTime(t);
+      if (Number.isFinite(t) && Date.now() >= seekingUntilRef.current) setCurrentTime(t);
       if (Number.isFinite(d) && d > 0) setDuration(d);
-    }, 500);
+    }, 450);
     return () => clearInterval(timer);
   }, [isYoutubePlayback]);
 
@@ -1022,6 +1107,7 @@ export default function App() {
     },
     [showToast, recordFailedUrl]
   );
+  tryResolveTrackStreamRef.current = tryResolveTrackStream;
 
   // Load Native Android MediaPlayer (background audio) OR HTML5 Audio/Video + HLS.js
   useEffect(() => {
@@ -1204,7 +1290,9 @@ export default function App() {
     const onTimeUpdate = () => {
       const t = activeEl.currentTime || 0;
       const d = activeEl.duration || currentTrack?.duration || 0;
-      setCurrentTime(t);
+      if (Date.now() >= seekingUntilRef.current) {
+        setCurrentTime(t);
+      }
       if (Number.isFinite(d) && d > 0) setDuration(d);
 
       if (eqSettings.crossfadeSeconds > 0 && d > eqSettings.crossfadeSeconds + 2) {
@@ -1323,8 +1411,24 @@ export default function App() {
       }, 9000);
     };
 
+    const applyPendingSeek = () => {
+      if (pendingMediaSeekRef.current === null) return;
+      if (activeEl.readyState >= 1) {
+        const targetSec = pendingMediaSeekRef.current;
+        pendingMediaSeekRef.current = null;
+        try {
+          const elDur = Number.isFinite(activeEl.duration) && activeEl.duration > 0 ? activeEl.duration : targetSec;
+          activeEl.currentTime = Math.max(0, Math.min(targetSec, elDur));
+        } catch {
+          // ignore
+        }
+      }
+    };
+
     activeEl.addEventListener('timeupdate', onTimeUpdate);
     activeEl.addEventListener('loadedmetadata', onTimeUpdate);
+    activeEl.addEventListener('loadedmetadata', applyPendingSeek);
+    activeEl.addEventListener('canplay', applyPendingSeek);
     activeEl.addEventListener('playing', onPlaying);
     activeEl.addEventListener('playing', clearStallTimer);
     activeEl.addEventListener('canplay', clearStallTimer);
@@ -1338,6 +1442,8 @@ export default function App() {
       clearStallTimer();
       activeEl.removeEventListener('timeupdate', onTimeUpdate);
       activeEl.removeEventListener('loadedmetadata', onTimeUpdate);
+      activeEl.removeEventListener('loadedmetadata', applyPendingSeek);
+      activeEl.removeEventListener('canplay', applyPendingSeek);
       activeEl.removeEventListener('playing', onPlaying);
       activeEl.removeEventListener('playing', clearStallTimer);
       activeEl.removeEventListener('canplay', clearStallTimer);

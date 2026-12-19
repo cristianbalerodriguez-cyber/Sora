@@ -13,6 +13,8 @@ import {
   RefreshCw,
   Repeat,
   Repeat1,
+  RotateCcw,
+  RotateCw,
   Shuffle,
   SkipBack,
   SkipForward,
@@ -97,6 +99,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
   const [loadingLyrics, setLoadingLyrics] = useState(false);
   const [lyricsError, setLyricsError] = useState(false);
   const [lyricsNonce, setLyricsNonce] = useState(0);
+  const [dragTime, setDragTime] = useState<number | null>(null);
   const activeLineRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
@@ -444,8 +447,8 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
                     <video
                       ref={videoElementRef}
                       playsInline
-                      crossOrigin="anonymous"
-                      className="w-full h-full object-contain bg-black"
+                      onClick={onTogglePlay}
+                      className="w-full h-full object-contain bg-black cursor-pointer"
                     />
                   </div>
                 ) : (
@@ -525,13 +528,62 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
               min={0}
               max={duration > 0 ? duration : 1}
               step={0.1}
-              value={Math.min(currentTime, duration || 1)}
-              onChange={(e) => onSeek(Number(e.target.value))}
+              value={Math.min(dragTime !== null ? dragTime : currentTime, duration > 0 ? duration : 1)}
+              onPointerDown={() => setDragTime(currentTime)}
+              onTouchStart={() => setDragTime(currentTime)}
+              onChange={(e) => {
+                setDragTime(Number(e.target.value));
+              }}
+              onPointerUp={(e) => {
+                if (dragTime === null) return;
+                const val = Number((e.target as HTMLInputElement).value);
+                setDragTime(null);
+                onSeek(val);
+              }}
+              onTouchEnd={(e) => {
+                if (dragTime === null) return;
+                const val = Number((e.target as HTMLInputElement).value);
+                setDragTime(null);
+                onSeek(val);
+              }}
+              onMouseUp={(e) => {
+                if (dragTime === null) return;
+                const val = Number((e.target as HTMLInputElement).value);
+                setDragTime(null);
+                onSeek(val);
+              }}
+              onKeyUp={(e) => {
+                const val = Number((e.target as HTMLInputElement).value);
+                setDragTime(null);
+                onSeek(val);
+              }}
               aria-label="Progreso de reproducción"
               className="sonora-range w-full"
             />
             <div className="flex items-center justify-between text-xs font-mono tabular-nums text-zinc-300">
-              <span>{formatTime(currentTime)}</span>
+              <span>{formatTime(dragTime !== null ? dragTime : currentTime)}</span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => onSeek(Math.max(0, currentTime - 10))}
+                  aria-label="Regresar 10 segundos"
+                  title="Regresar 10 segundos"
+                  className="min-h-[28px] px-2.5 rounded-full bg-white/10 hover:bg-white/20 text-[11px] font-sans font-bold text-white flex items-center gap-1 active:scale-95 transition-all"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  <span>-10s</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onSeek(Math.min(duration > 0 ? duration : currentTime + 10, currentTime + 10))}
+                  aria-label="Adelantar 10 segundos"
+                  title="Adelantar 10 segundos"
+                  className="min-h-[28px] px-2.5 rounded-full bg-white/10 hover:bg-white/20 text-[11px] font-sans font-bold text-white flex items-center gap-1 active:scale-95 transition-all"
+                >
+                  <span>+10s</span>
+                  <RotateCw className="w-3 h-3" />
+                </button>
+              </div>
               <span>{formatTime(duration)}</span>
             </div>
           </div>

@@ -229,28 +229,31 @@ input[type="range"].sonora-range {
   appearance: none;
   background: transparent;
   cursor: pointer;
+  min-height: 30px;
+  touch-action: pan-x;
 }
 
 input[type="range"].sonora-range::-webkit-slider-runnable-track {
-  height: 4px;
+  height: 5px;
   border-radius: 9999px;
-  background: rgba(255, 255, 255, 0.18);
+  background: rgba(255, 255, 255, 0.22);
 }
 
 input[type="range"].sonora-range::-webkit-slider-thumb {
   -webkit-appearance: none;
   appearance: none;
-  width: 14px;
-  height: 14px;
+  width: 18px;
+  height: 18px;
   border-radius: 9999px;
   background: #ffffff;
-  margin-top: -5px;
-  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.45);
+  margin-top: -6.5px;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.5);
   transition: transform 150ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 
-input[type="range"].sonora-range:hover::-webkit-slider-thumb {
-  transform: scale(1.18);
+input[type="range"].sonora-range:hover::-webkit-slider-thumb,
+input[type="range"].sonora-range:active::-webkit-slider-thumb {
+  transform: scale(1.22);
 }
 
 .pb-safe {

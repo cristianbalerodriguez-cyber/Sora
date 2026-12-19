@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   X,
   Palette,
@@ -11,19 +11,35 @@ import {
   Download,
   Package,
   ExternalLink,
+  Image as ImageIcon,
+  Loader2,
+  RotateCcw,
+  Sparkles,
+  UserCircle2,
 } from 'lucide-react';
 import { ACCENT_COLORS, FLUTTER_ARCHITECTURE_DOCS } from '../data/catalog';
+import { AVATAR_SKINS, PLAY_BUTTON_SKINS } from '../data/skins';
 import { AppSettings } from '../types/media';
 import { usePWAInstall } from '../hooks/usePWAInstall';
 import { PermissionState, isNativeAndroid, requestBatteryOptimizationExemption } from '../services/nativeAndroid';
+import { CustomAvatar } from './CustomAvatar';
+import { GlowingPlayButton } from './GlowingPlayButton';
+import { HOME_BG_PRESETS } from './HomeView';
 
 interface SettingsAndArchModalProps {
   open: boolean;
   initialSection?: 'settings' | 'apk' | 'architecture';
+  focusBlock?: 'avatar' | 'playbtn' | null;
   settings: AppSettings;
+  customAvatarImageUrl: string | null;
+  customBgImageUrl?: string | null;
   mediaPermission: PermissionState;
   onRequestMediaPermissions: () => void;
   onChangeSettings: (next: AppSettings) => void;
+  onUploadAvatarImage: (file: File) => void | Promise<unknown>;
+  onResetAvatarImage: () => void;
+  onUploadBgImage?: (file: File) => void | Promise<unknown>;
+  onResetBgImage?: () => void;
   onTestAudioDucking: () => void;
   onClose: () => void;
 }
@@ -34,9 +50,15 @@ export const SettingsAndArchModal: React.FC<SettingsAndArchModalProps> = ({
   open,
   initialSection = 'settings',
   settings,
+  customAvatarImageUrl,
+  customBgImageUrl = null,
   mediaPermission,
   onRequestMediaPermissions,
   onChangeSettings,
+  onUploadAvatarImage,
+  onResetAvatarImage,
+  onUploadBgImage,
+  onResetBgImage,
   onTestAudioDucking,
   onClose,
 }) => {
@@ -44,6 +66,10 @@ export const SettingsAndArchModal: React.FC<SettingsAndArchModalProps> = ({
   const [archTab, setArchTab] = useState<ArchTab>('tree');
   const [copied, setCopied] = useState(false);
   const [copiedApkCmd, setCopiedApkCmd] = useState(false);
+  const [uploadingAvatar, setUploadingAvatar] = useState(false);
+  const [uploadingBg, setUploadingBg] = useState(false);
+  const avatarInputRef = useRef<HTMLInputElement | null>(null);
+  const bgInputRef = useRef<HTMLInputElement | null>(null);
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
 
   useEffect(() => {
@@ -138,6 +164,390 @@ export const SettingsAndArchModal: React.FC<SettingsAndArchModalProps> = ({
         <div className="p-6 overflow-y-auto space-y-6">
           {section === 'settings' && (
             <>
+              {/* Top-left Avatar Circle Customization (Phone image or Pre-made Skins) */}
+              <div className="p-4 rounded-2xl bg-[#121212] border border-white/10 space-y-4">
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-3.5 min-w-0">
+                    <CustomAvatar
+                      settings={settings}
+                      customAvatarImageUrl={customAvatarImageUrl}
+                      size="lg"
+                    />
+                    <div className="min-w-0">
+                      <h3 className="text-sm font-bold text-white flex items-center gap-1.5">
+                        <UserCircle2 className="w-4 h-4 text-[var(--sonora-accent)] shrink-0" />
+                        <span className="truncate">
+                          {settings.profileName?.trim()
+                            ? settings.profileName.trim()
+                            : 'Icono circular superior izquierdo'}
+                        </span>
+                      </h3>
+                      <p className="text-xs text-zinc-400 mt-0.5">
+                        Cambia tu nombre, pon una foto de tu galería o elige una skin lista.
+                      </p>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Name Input */}
+                <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+                  <label className="flex-1 min-h-[42px] px-3.5 rounded-xl bg-[#1C1C1C] border border-white/10 focus-within:border-[var(--sonora-accent)] text-xs font-semibold text-zinc-300 flex items-center gap-2.5 transition-colors">
+                    <span className="shrink-0">Tu nombre</span>
+                    <input
+                      type="text"
+                      maxLength={28}
+                      value={settings.profileName || ''}
+                      placeholder="Ej. Ricardo, Ana..."
+                      onChange={(e) => {
+                        const nextName = e.target.value;
+                        const firstLetter = nextName.trim().slice(0, 1).toUpperCase();
+                        onChangeSettings({
+                          ...settings,
+                          profileName: nextName,
+                          avatarLetter: firstLetter || settings.avatarLetter,
+                        });
+                      }}
+                      className="flex-1 min-w-0 bg-transparent text-sm font-semibold text-white placeholder:text-zinc-500 outline-none"
+                    />
+                  </label>
+
+                  <label className="min-h-[42px] px-3 rounded-xl bg-[#1C1C1C] border border-white/10 text-xs font-semibold text-zinc-200 inline-flex items-center justify-between gap-2 shrink-0">
+                    <span>Letra</span>
+                    <input
+                      type="text"
+                      maxLength={1}
+                      value={settings.avatarLetter}
+                      placeholder="R"
+                      onChange={(e) =>
+                        onChangeSettings({
+                          ...settings,
+                          avatarType: 'skin',
+                          avatarLetter: e.target.value.toUpperCase().slice(0, 1),
+                        })
+                      }
+                      className="w-8 h-7 rounded bg-[#2A2A2A] text-center font-bold text-white outline-none focus:ring-1 focus:ring-[var(--sonora-accent)]"
+                    />
+                  </label>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <input
+                    ref={avatarInputRef}
+                    type="file"
+                    accept="image/*"
+                    className="sr-only"
+                    onChange={async (e) => {
+                      const file = e.target.files?.[0];
+                      e.target.value = '';
+                      if (!file) return;
+                      setUploadingAvatar(true);
+                      try {
+                        await onUploadAvatarImage(file);
+                      } finally {
+                        setUploadingAvatar(false);
+                      }
+                    }}
+                  />
+                  <button
+                    type="button"
+                    disabled={uploadingAvatar}
+                    onClick={() => avatarInputRef.current?.click()}
+                    className="min-h-[42px] px-4 rounded-xl bg-[var(--sonora-accent)] hover:brightness-110 disabled:opacity-70 text-xs font-bold text-black inline-flex items-center gap-2 cursor-pointer transition-all"
+                  >
+                    {uploadingAvatar ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <ImageIcon className="w-4 h-4" />
+                    )}
+                    <span>{uploadingAvatar ? 'Cargando foto...' : 'Subir imagen de la galería'}</span>
+                  </button>
+
+                  {settings.avatarType === 'image' && customAvatarImageUrl && (
+                    <button
+                      type="button"
+                      onClick={onResetAvatarImage}
+                      className="min-h-[42px] px-3.5 rounded-xl bg-[#242424] hover:bg-[#303030] text-xs font-semibold text-zinc-200 inline-flex items-center gap-1.5"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      <span>Quitar foto</span>
+                    </button>
+                  )}
+                </div>
+
+                <div>
+                  <p className="text-xs font-semibold text-zinc-300 mb-2">Skins listas para el icono</p>
+                  <div className="grid grid-cols-5 sm:grid-cols-5 gap-2">
+                    {AVATAR_SKINS.map((sk) => {
+                      const active = settings.avatarType === 'skin' && settings.avatarSkinId === sk.id;
+                      return (
+                        <button
+                          key={sk.id}
+                          type="button"
+                          onClick={() =>
+                            onChangeSettings({
+                              ...settings,
+                              avatarType: 'skin',
+                              avatarSkinId: sk.id,
+                            })
+                          }
+                          className={`flex flex-col items-center gap-1.5 p-2 rounded-xl border transition-all ${
+                            active
+                              ? 'border-[var(--sonora-accent)] bg-white/10'
+                              : 'border-white/10 bg-[#181818] hover:border-white/25'
+                          }`}
+                        >
+                          <CustomAvatar
+                            settings={{ ...settings, avatarType: 'skin', avatarSkinId: sk.id }}
+                            customAvatarImageUrl={null}
+                            size="sm"
+                          />
+                          <span className="text-[10px] font-semibold text-zinc-200 truncate w-full text-center">
+                            {sk.name}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+
+              {/* Wallpaper / Background Image Customization */}
+              {onUploadBgImage && onResetBgImage && (
+                <div className="p-4 rounded-2xl bg-[#121212] border border-white/10 space-y-4">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <h3 className="text-sm font-bold text-white flex items-center gap-1.5">
+                        <ImageIcon className="w-4 h-4 text-[var(--sonora-accent)] shrink-0" />
+                        <span>Imagen de fondo de pantalla</span>
+                      </h3>
+                      <p className="text-xs text-zinc-400 mt-0.5">
+                        Sube una foto optimizada desde tu galería, elige un color o usa un fondo degradado.
+                      </p>
+                    </div>
+                    {settings.homeBgType === 'image' && customBgImageUrl && (
+                      <img
+                        src={customBgImageUrl}
+                        alt="Vista previa de fondo"
+                        className="w-12 h-12 rounded-lg object-cover border border-white/15 shrink-0"
+                      />
+                    )}
+                  </div>
+
+                  <div className="grid grid-cols-3 sm:grid-cols-6 gap-2">
+                    {HOME_BG_PRESETS.map((preset) => {
+                      const active = settings.homeBgType === 'preset' && settings.homeBgPreset === preset.id;
+                      return (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          onClick={() =>
+                            onChangeSettings({
+                              ...settings,
+                              homeBgType: 'preset',
+                              homeBgPreset: preset.id,
+                            })
+                          }
+                          className={`flex flex-col items-center gap-1.5 p-1.5 rounded-xl border transition-colors ${
+                            active
+                              ? 'border-[var(--sonora-accent)] bg-white/10'
+                              : 'border-white/10 bg-[#181818] hover:border-white/25'
+                          }`}
+                        >
+                          <span
+                            className="w-full h-7 rounded-md border border-white/10"
+                            style={{ background: preset.css }}
+                          />
+                          <span className="text-[10px] font-medium text-zinc-200 truncate w-full text-center">
+                            {preset.name}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <input
+                      ref={bgInputRef}
+                      type="file"
+                      accept="image/*"
+                      className="sr-only"
+                      onChange={async (e) => {
+                        const file = e.target.files?.[0];
+                        e.target.value = '';
+                        if (!file) return;
+                        setUploadingBg(true);
+                        try {
+                          await onUploadBgImage(file);
+                        } finally {
+                          setUploadingBg(false);
+                        }
+                      }}
+                    />
+                    <button
+                      type="button"
+                      disabled={uploadingBg}
+                      onClick={() => bgInputRef.current?.click()}
+                      className="min-h-[42px] px-4 rounded-xl bg-[var(--sonora-accent)] hover:brightness-110 disabled:opacity-70 text-xs font-bold text-black inline-flex items-center gap-2 cursor-pointer transition-all"
+                    >
+                      {uploadingBg ? (
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <ImageIcon className="w-4 h-4" />
+                      )}
+                      <span>{uploadingBg ? 'Optimizando fondo...' : 'Subir foto de fondo'}</span>
+                    </button>
+
+                    <label className="min-h-[42px] px-3.5 rounded-xl bg-[#242424] hover:bg-[#303030] border border-white/10 text-xs font-semibold text-white inline-flex items-center gap-2 cursor-pointer">
+                      <input
+                        type="color"
+                        value={settings.homeBgColor || '#121212'}
+                        onChange={(e) =>
+                          onChangeSettings({
+                            ...settings,
+                            homeBgType: 'color',
+                            homeBgColor: e.target.value,
+                          })
+                        }
+                        className="w-5 h-5 rounded cursor-pointer bg-transparent border-0"
+                      />
+                      <span>Color</span>
+                    </label>
+
+                    <button
+                      type="button"
+                      onClick={onResetBgImage}
+                      className="min-h-[42px] px-3.5 rounded-xl bg-[#242424] hover:bg-[#303030] text-xs font-semibold text-zinc-200 inline-flex items-center gap-1.5"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      <span>Restablecer</span>
+                    </button>
+                  </div>
+
+                  {settings.homeBgType === 'image' && customBgImageUrl && (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-1">
+                      <label className="space-y-1.5">
+                        <div className="flex justify-between text-xs text-zinc-300">
+                          <span>Oscuridad</span>
+                          <span className="font-mono tabular-nums">{settings.homeBgDim}%</span>
+                        </div>
+                        <input
+                          type="range"
+                          min={0}
+                          max={85}
+                          value={settings.homeBgDim}
+                          onChange={(e) =>
+                            onChangeSettings({ ...settings, homeBgDim: Number(e.target.value) })
+                          }
+                          className="w-full accent-[var(--sonora-accent)]"
+                        />
+                      </label>
+
+                      <label className="space-y-1.5">
+                        <div className="flex justify-between text-xs text-zinc-300">
+                          <span>Desenfoque</span>
+                          <span className="font-mono tabular-nums">{settings.homeBgBlur}px</span>
+                        </div>
+                        <input
+                          type="range"
+                          min={0}
+                          max={20}
+                          value={settings.homeBgBlur}
+                          onChange={(e) =>
+                            onChangeSettings({ ...settings, homeBgBlur: Number(e.target.value) })
+                          }
+                          className="w-full accent-[var(--sonora-accent)]"
+                        />
+                      </label>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Glowing & Animated Play Button Skin Picker */}
+              <div className="p-4 rounded-2xl bg-[#121212] border border-white/10 space-y-4">
+                <div className="flex items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <h3 className="text-sm font-bold text-white flex items-center gap-1.5">
+                      <Sparkles className="w-4 h-4 text-[var(--sonora-accent)] shrink-0" />
+                      <span>Botón de reproducción (brillo y animación)</span>
+                    </h3>
+                    <p className="text-xs text-zinc-400 mt-0.5">
+                      Cambia el color del botón verde por colores sólidos o estilos neón que brillan y se mueven.
+                    </p>
+                  </div>
+                  <div className="shrink-0 pl-2">
+                    <GlowingPlayButton skinId={settings.playButtonSkinId} size="lg" />
+                  </div>
+                </div>
+
+                <div className="space-y-3">
+                  <div>
+                    <p className="text-xs font-semibold text-zinc-300 mb-2">Colores que brillan y con animación</p>
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                      {PLAY_BUTTON_SKINS.filter((s) => s.category === 'glow').map((sk) => {
+                        const active = settings.playButtonSkinId === sk.id;
+                        return (
+                          <button
+                            key={sk.id}
+                            type="button"
+                            onClick={() =>
+                              onChangeSettings({
+                                ...settings,
+                                playButtonSkinId: sk.id,
+                                accentColor: sk.accentHex,
+                              })
+                            }
+                            className={`flex flex-col items-center gap-2 p-3 rounded-xl border transition-all ${
+                              active
+                                ? 'border-white bg-white/10'
+                                : 'border-white/10 bg-[#181818] hover:border-white/25'
+                            }`}
+                          >
+                            <GlowingPlayButton skinId={sk.id} size="sm" asBadge />
+                            <span className="text-[11px] font-bold text-white truncate w-full text-center">
+                              {sk.name}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div>
+                    <p className="text-xs font-semibold text-zinc-300 mb-2">Colores sólidos</p>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {PLAY_BUTTON_SKINS.filter((s) => s.category === 'solid').map((sk) => {
+                        const active = settings.playButtonSkinId === sk.id;
+                        return (
+                          <button
+                            key={sk.id}
+                            type="button"
+                            onClick={() =>
+                              onChangeSettings({
+                                ...settings,
+                                playButtonSkinId: sk.id,
+                                accentColor: sk.accentHex,
+                              })
+                            }
+                            className={`min-h-[42px] px-3 rounded-xl border flex items-center gap-2 text-xs font-semibold transition-colors ${
+                              active
+                                ? 'border-white bg-white/10 text-white'
+                                : 'border-white/10 bg-[#181818] text-zinc-300 hover:border-white/25'
+                            }`}
+                          >
+                            <span
+                              className="w-5 h-5 rounded-full shrink-0 border border-white/20"
+                              style={{ background: sk.background }}
+                            />
+                            <span>{sk.name}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </div>
+              </div>
+
               <div>
                 <h3 className="text-sm font-semibold text-white mb-1">Color de acento de la interfaz</h3>
                 <p className="text-xs text-zinc-400 mb-3">Personaliza el color de controles activos, barras y botones.</p>
@@ -168,10 +578,10 @@ export const SettingsAndArchModal: React.FC<SettingsAndArchModalProps> = ({
                   <div className="min-w-0">
                     <p className="text-sm font-medium text-white flex items-center gap-2">
                       <ShieldCheck className="w-4 h-4 text-[var(--sonora-accent)] shrink-0" />
-                      Permisos de almacenamiento, MP3 y video
+                      Permisos completos (Audio, Video, Imágenes y Notificaciones)
                     </p>
                     <p className="text-xs text-zinc-400 mt-0.5">
-                      Permite guardar canciones y videos en tu teléfono (Documents/Sonora) para escucharlos en línea y sin conexión.
+                      Necesario para descargas en Descargas/Sonora, cambiar tu foto/fondo desde la galería y controlar la música fuera de la app.
                     </p>
                   </div>
                   <button
@@ -183,25 +593,25 @@ export const SettingsAndArchModal: React.FC<SettingsAndArchModalProps> = ({
                         : 'bg-[var(--sonora-accent)] text-black hover:brightness-110'
                     }`}
                   >
-                    {mediaPermission === 'granted' ? 'Permisos activos' : 'Conceder permisos'}
+                    {mediaPermission === 'granted' ? 'Permisos activos' : 'Activar permisos'}
                   </button>
                 </div>
 
                 <div className="p-4 rounded-xl bg-[#121212] border border-white/5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                   <div className="min-w-0">
                     <p className="text-sm font-medium text-white flex items-center gap-2">
-                      <Smartphone className="w-4 h-4 text-zinc-400" />
-                      Controles fuera de la app (Notificación y pantalla bloqueada)
+                      <Smartphone className="w-4 h-4 text-[var(--sonora-accent)] shrink-0" />
+                      Seguir sonando fuera de la app y con pantalla apagada
                     </p>
                     <p className="text-xs text-zinc-400 mt-0.5">
-                      Muestra la tarjeta de reproducción con portada, barra de tiempo, favorito, pausa y cierre fuera de Sonora.
+                      Quita la restricción de batería en Android para que la música no se detenga al salir de Sonora o bloquear el teléfono.
                     </p>
                   </div>
                   {isNativeAndroid() ? (
                     <button
                       type="button"
                       onClick={() => requestBatteryOptimizationExemption()}
-                      className="min-h-[38px] px-3.5 rounded-lg bg-[#242424] hover:bg-[#303030] text-xs font-semibold text-white whitespace-nowrap shrink-0"
+                      className="min-h-[38px] px-3.5 rounded-lg bg-[var(--sonora-accent)] hover:brightness-110 text-xs font-bold text-black whitespace-nowrap shrink-0"
                     >
                       Sin ahorro de batería
                     </button>

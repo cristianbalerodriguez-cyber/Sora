@@ -22,16 +22,21 @@ export class SonoraAudioDSP {
   private masterGain: GainNode | null = null;
   public analyser: AnalyserNode | null = null;
 
-  private ensureContext(): AudioContext {
-    if (!this.ctx) {
-      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      this.ctx = new AudioCtx();
-      this.buildGraph(this.ctx);
+  private ensureContext(): AudioContext | null {
+    try {
+      if (!this.ctx) {
+        const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+        if (!AudioCtx) return null;
+        this.ctx = new AudioCtx();
+        this.buildGraph(this.ctx);
+      }
+      if (this.ctx.state === 'suspended') {
+        this.ctx.resume().catch(() => {});
+      }
+      return this.ctx;
+    } catch {
+      return null;
     }
-    if (this.ctx.state === 'suspended') {
-      this.ctx.resume().catch(() => {});
-    }
-    return this.ctx;
   }
 
   private buildGraph(ctx: AudioContext) {
@@ -107,17 +112,23 @@ export class SonoraAudioDSP {
     this.masterGain.connect(ctx.destination);
   }
 
-  public attachElement(el: HTMLMediaElement): void {
+  public attachElement(el: HTMLMediaElement): boolean {
+    const existing = this.mediaNodes.get(el);
     const ctx = this.ensureContext();
-    if (!this.inputGain) return;
+    if (!ctx || !this.inputGain) return false;
 
-    let source = this.mediaNodes.get(el);
+    // Avoid trapping audio inside a suspended AudioContext before first running state
+    if (!existing && ctx.state !== 'running') {
+      return false;
+    }
+
+    let source = existing;
     if (!source) {
       try {
         source = ctx.createMediaElementSource(el);
         this.mediaNodes.set(el, source);
       } catch {
-        return;
+        return false;
       }
     }
 
@@ -132,6 +143,11 @@ export class SonoraAudioDSP {
       source.connect(this.inputGain);
       this.activeSource = source;
     }
+    return true;
+  }
+
+  public isAttached(el: HTMLMediaElement): boolean {
+    return this.mediaNodes.has(el);
   }
 
   public applySettings(settings: EqualizerSettings): void {
@@ -175,8 +191,13 @@ export class SonoraAudioDSP {
   }
 
   public resume(): void {
-    if (this.ctx && this.ctx.state === 'suspended') {
-      this.ctx.resume().catch(() => {});
+    try {
+      const ctx = this.ensureContext();
+      if (ctx && ctx.state === 'suspended') {
+        ctx.resume().catch(() => {});
+      }
+    } catch {
+      // Ignore AudioContext resume errors
     }
   }
 }

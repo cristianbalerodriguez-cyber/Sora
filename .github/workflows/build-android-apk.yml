@@ -81,6 +81,7 @@ jobs:
               '<uses-permission android:name="android.permission.RECORD_AUDIO" />',
               '<uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />',
               '<uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />',
+              '<uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />',
               '<uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />',
               '<uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />',
           ]
@@ -218,6 +219,7 @@ jobs:
               public static int queueIndex = -1;
 
               private MediaPlayer mediaPlayer;
+              private int playGeneration = 0;
               private boolean playerPrepared = false;
               private boolean nativeAudioActive = false;
               private boolean isForeground = false;
@@ -229,6 +231,7 @@ jobs:
               private PowerManager.WakeLock wakeLock;
               private WifiManager.WifiLock wifiLock;
               private final ExecutorService artExecutor = Executors.newSingleThreadExecutor();
+              private final ExecutorService releaseExecutor = Executors.newSingleThreadExecutor();
               private final Handler tickHandler = new Handler(Looper.getMainLooper());
 
               private String curTrackId = "";
@@ -259,6 +262,7 @@ jobs:
                           }
                       }
                       if (curPlaying) {
+                          manageLocks(true);
                           tickHandler.postDelayed(this, 500L);
                       }
                   }
@@ -342,12 +346,15 @@ jobs:
                       pendingSeekMs = intent.getLongExtra("startMs", 0L);
                       curPositionMs = pendingSeekMs;
                       long passedDur = intent.getLongExtra("durationMs", 0L);
-                      if (passedDur > 0) curDurationMs = passedDur;
+                      curDurationMs = passedDur > 0 ? passedDur : 0L;
                       String nextCover = safeStr(intent.getStringExtra("coverUrl"), "");
                       if (!nextCover.isEmpty() && !nextCover.equals(curCoverUrl)) {
                           curCoverUrl = nextCover;
                           curArtwork = null;
                           loadArtworkAsync(nextCover);
+                      } else if (nextCover.isEmpty()) {
+                          curCoverUrl = "";
+                          curArtwork = null;
                       }
                       startNativeAudio(curUrl);
                   } else if (ACTION_PAUSE.equals(action)) {
@@ -376,6 +383,7 @@ jobs:
                       }
                       updateMetadata();
                       updatePlaybackState();
+                      manageLocks(curPlaying);
                       showOrUpdateNotification();
                   } else if (ACTION_PLAY_PAUSE.equals(action)) {
                       if (curPlaying) handlePause();
@@ -393,25 +401,30 @@ jobs:
                       stopPlaybackService();
                   }
                   } catch (Throwable ignored) {}
-                  return START_NOT_STICKY;
+                  return curPlaying ? START_STICKY : START_NOT_STICKY;
               }
 
               private void startNativeAudio(final String urlStr) {
                   if (urlStr == null || urlStr.isEmpty()) return;
+                  final int gen = ++playGeneration;
+                  final String targetTrackId = curTrackId;
                   releaseMediaPlayer();
                   nativeAudioActive = true;
                   playerPrepared = false;
                   curPlaying = true;
+                  curPositionMs = pendingSeekMs;
                   manageLocks(true);
                   requestAudioFocus();
                   updateMetadata();
                   updatePlaybackState();
                   showOrUpdateNotification();
+                  SonoraNativePlugin.emitPlaybackTick(targetTrackId, curPositionMs, curDurationMs, true, curFavorite, false, null);
 
                   try {
-                      mediaPlayer = new MediaPlayer();
-                      mediaPlayer.setWakeMode(getApplicationContext(), PowerManager.PARTIAL_WAKE_LOCK);
-                      mediaPlayer.setAudioAttributes(
+                      final MediaPlayer mp = new MediaPlayer();
+                      mediaPlayer = mp;
+                      mp.setWakeMode(getApplicationContext(), PowerManager.PARTIAL_WAKE_LOCK);
+                      mp.setAudioAttributes(
                           new AudioAttributes.Builder()
                               .setUsage(AudioAttributes.USAGE_MEDIA)
                               .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
@@ -419,38 +432,53 @@ jobs:
                       );
 
                       if (urlStr.startsWith("content://") || urlStr.startsWith("file://")) {
-                          mediaPlayer.setDataSource(getApplicationContext(), Uri.parse(urlStr));
+                          mp.setDataSource(getApplicationContext(), Uri.parse(urlStr));
                       } else {
                           Map<String, String> headers = new HashMap<>();
+                          headers.put("Accept", "*/*");
+                          headers.put("Connection", "keep-alive");
                           if (urlStr.contains("googlevideo.com")) {
                               headers.put("User-Agent", "com.google.android.youtube/19.45.4 (Linux; U; Android 14)");
                           } else {
                               headers.put("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/124.0.0.0 Mobile Safari/537.36");
                           }
-                          mediaPlayer.setDataSource(getApplicationContext(), Uri.parse(urlStr), headers);
+                          mp.setDataSource(getApplicationContext(), Uri.parse(urlStr), headers);
                       }
 
-                      mediaPlayer.setOnPreparedListener(mp -> {
+                      mp.setOnPreparedListener(preparedMp -> {
+                          if (gen != playGeneration || mediaPlayer != preparedMp) {
+                              return;
+                          }
                           playerPrepared = true;
-                          int dur = mp.getDuration();
+                          int dur = preparedMp.getDuration();
                           if (dur > 0) curDurationMs = dur;
-                          if (pendingSeekMs > 0 && pendingSeekMs < dur) {
-                              try { mp.seekTo((int) pendingSeekMs); } catch (Exception ignored) {}
+                          if (pendingSeekMs > 0 && (dur <= 0 || pendingSeekMs < dur)) {
+                              try { preparedMp.seekTo((int) pendingSeekMs); } catch (Exception ignored) {}
                               pendingSeekMs = 0L;
                           }
-                          mp.start();
+                          try { preparedMp.setVolume(1.0f, 1.0f); } catch (Exception ignored) {}
+                          if (!curPlaying) {
+                              updateMetadata();
+                              updatePlaybackState();
+                              showOrUpdateNotification();
+                              return;
+                          }
+                          preparedMp.start();
                           curPlaying = true;
                           updateMetadata();
                           updatePlaybackState();
                           showOrUpdateNotification();
                           startTicker();
-                          SonoraNativePlugin.emitPlaybackTick(curTrackId, curPositionMs, curDurationMs, true, curFavorite, false, null);
+                          SonoraNativePlugin.emitPlaybackTick(targetTrackId, curPositionMs, curDurationMs, true, curFavorite, false, null);
                       });
 
-                      mediaPlayer.setOnCompletionListener(mp -> {
+                      mp.setOnCompletionListener(completedMp -> {
+                          if (gen != playGeneration || mediaPlayer != completedMp) {
+                              return;
+                          }
                           curPlaying = false;
                           stopTicker();
-                          SonoraNativePlugin.emitPlaybackTick(curTrackId, curDurationMs, curDurationMs, false, curFavorite, true, null);
+                          SonoraNativePlugin.emitPlaybackTick(targetTrackId, curDurationMs, curDurationMs, false, curFavorite, true, null);
                           // Auto-advance directly inside the native service even if screen is off!
                           if (!queue.isEmpty() && queueIndex >= 0 && queueIndex + 1 < queue.size()) {
                               handleNext();
@@ -460,20 +488,24 @@ jobs:
                           }
                       });
 
-                      mediaPlayer.setOnErrorListener((mp, what, extra) -> {
+                      mp.setOnErrorListener((errMp, what, extra) -> {
+                          if (gen != playGeneration || mediaPlayer != errMp) {
+                              return true;
+                          }
                           curPlaying = false;
                           stopTicker();
-                          SonoraNativePlugin.emitPlaybackTick(curTrackId, curPositionMs, curDurationMs, false, curFavorite, false, "Error audio " + what);
+                          SonoraNativePlugin.emitPlaybackTick(targetTrackId, curPositionMs, curDurationMs, false, curFavorite, false, "Error audio " + what);
                           updatePlaybackState();
                           showOrUpdateNotification();
                           return true;
                       });
 
-                      mediaPlayer.prepareAsync();
+                      mp.prepareAsync();
                   } catch (Exception e) {
+                      if (gen != playGeneration) return;
                       nativeAudioActive = false;
                       curPlaying = false;
-                      SonoraNativePlugin.emitPlaybackTick(curTrackId, 0L, curDurationMs, false, curFavorite, false, e.getMessage());
+                      SonoraNativePlugin.emitPlaybackTick(targetTrackId, 0L, curDurationMs, false, curFavorite, false, e.getMessage());
                   }
               }
 
@@ -577,10 +609,18 @@ jobs:
               private void releaseMediaPlayer() {
                   stopTicker();
                   playerPrepared = false;
-                  if (mediaPlayer != null) {
-                      try { mediaPlayer.reset(); } catch (Exception ignored) {}
-                      try { mediaPlayer.release(); } catch (Exception ignored) {}
-                      mediaPlayer = null;
+                  final MediaPlayer old = mediaPlayer;
+                  mediaPlayer = null;
+                  if (old != null) {
+                      try { old.setOnPreparedListener(null); } catch (Exception ignored) {}
+                      try { old.setOnCompletionListener(null); } catch (Exception ignored) {}
+                      try { old.setOnErrorListener(null); } catch (Exception ignored) {}
+                      try { old.setOnBufferingUpdateListener(null); } catch (Exception ignored) {}
+                      releaseExecutor.execute(() -> {
+                          try { old.stop(); } catch (Exception ignored) {}
+                          try { old.reset(); } catch (Exception ignored) {}
+                          try { old.release(); } catch (Exception ignored) {}
+                      });
                   }
               }
 
@@ -618,7 +658,7 @@ jobs:
               private void manageLocks(boolean acquire) {
                   try {
                       if (wakeLock != null) {
-                          if (acquire && !wakeLock.isHeld()) wakeLock.acquire(2 * 60 * 60 * 1000L);
+                          if (acquire && !wakeLock.isHeld()) wakeLock.acquire(6 * 60 * 60 * 1000L);
                           else if (!acquire && wakeLock.isHeld()) wakeLock.release();
                       }
                       if (wifiLock != null) {
@@ -778,6 +818,7 @@ jobs:
               }
 
               private void stopPlaybackService() {
+                  playGeneration++;
                   curPlaying = false;
                   nativeAudioActive = false;
                   releaseMediaPlayer();
@@ -813,7 +854,19 @@ jobs:
               }
 
               @Override
+              public void onTaskRemoved(Intent rootIntent) {
+                  // Keep audio running smoothly if user swipes the app away while playing
+                  if (curPlaying) {
+                      manageLocks(true);
+                      showOrUpdateNotification();
+                  } else {
+                      super.onTaskRemoved(rootIntent);
+                  }
+              }
+
+              @Override
               public void onDestroy() {
+                  playGeneration++;
                   releaseMediaPlayer();
                   manageLocks(false);
                   if (mediaSession != null) {
@@ -821,6 +874,7 @@ jobs:
                       mediaSession.release();
                   }
                   artExecutor.shutdownNow();
+                  releaseExecutor.shutdown();
                   super.onDestroy();
               }
 
@@ -933,6 +987,55 @@ jobs:
                           }
                       }
                       res.put("granted", true);
+                  } catch (Throwable ignored) {
+                      res.put("granted", false);
+                  }
+                  call.resolve(res);
+              }
+
+              @PluginMethod
+              public void requestAllPermissions(PluginCall call) {
+                  JSObject res = new JSObject();
+                  try {
+                      Context ctx = getContext();
+                      if (ctx == null || getActivity() == null) {
+                          res.put("granted", false);
+                          call.resolve(res);
+                          return;
+                      }
+                      java.util.List<String> needed = new java.util.ArrayList<>();
+                      if (Build.VERSION.SDK_INT >= 33) {
+                          String[] p33 = new String[] {
+                              android.Manifest.permission.READ_MEDIA_AUDIO,
+                              android.Manifest.permission.READ_MEDIA_VIDEO,
+                              android.Manifest.permission.READ_MEDIA_IMAGES,
+                              android.Manifest.permission.POST_NOTIFICATIONS
+                          };
+                          for (String perm : p33) {
+                              if (androidx.core.content.ContextCompat.checkSelfPermission(ctx, perm)
+                                  != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                                  needed.add(perm);
+                              }
+                          }
+                      } else {
+                          if (androidx.core.content.ContextCompat.checkSelfPermission(ctx, android.Manifest.permission.READ_EXTERNAL_STORAGE)
+                              != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                              needed.add(android.Manifest.permission.READ_EXTERNAL_STORAGE);
+                          }
+                          if (Build.VERSION.SDK_INT <= 29 &&
+                              androidx.core.content.ContextCompat.checkSelfPermission(ctx, android.Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                              != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                              needed.add(android.Manifest.permission.WRITE_EXTERNAL_STORAGE);
+                          }
+                      }
+                      if (!needed.isEmpty()) {
+                          androidx.core.app.ActivityCompat.requestPermissions(
+                              getActivity(),
+                              needed.toArray(new String[0]),
+                              1003
+                          );
+                      }
+                      res.put("granted", needed.isEmpty());
                   } catch (Throwable ignored) {
                       res.put("granted", false);
                   }
@@ -1129,7 +1232,7 @@ jobs:
 
                   JSObject started = new JSObject();
                   started.put("started", true);
-                  started.put("path", ("video".equals(mode) ? "Movies/Sonora/" : "Music/Sonora/") + safeName);
+                  started.put("path", ("video".equals(mode) ? "Descargas/Sonora/Videos/" : "Descargas/Sonora/Musica/") + safeName);
                   call.resolve(started);
 
                   executor.execute(() -> runDirectDownload(taskId, urlStr, safeName, mode, mimeType, userAgent, canceled));
@@ -1219,22 +1322,21 @@ jobs:
                   OutputStream out = null;
                   Uri mediaStoreUri = null;
                   File targetFile = null;
-                  String displayPath = ("video".equals(mode) ? "Movies/Sonora/" : "Music/Sonora/") + safeName;
+                  String subFolder = "video".equals(mode) ? "Sonora/Videos" : "Sonora/Musica";
+                  String displayPath = "Descargas/" + subFolder + "/" + safeName;
                   String finalLocalUri = null;
 
                   try {
-                      // Create destination using MediaStore on Android 10+ (works on Xiaomi, Samsung, Motorola, Android 10-15!)
+                      // Create destination using MediaStore.Downloads on Android 10+ (visible Download/Sonora/Musica & Download/Sonora/Videos!)
                       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                           ContentResolver cr = ctx.getContentResolver();
                           ContentValues cv = new ContentValues();
                           cv.put(MediaStore.MediaColumns.DISPLAY_NAME, safeName);
                           cv.put(MediaStore.MediaColumns.MIME_TYPE, mimeType);
-                          cv.put(MediaStore.MediaColumns.RELATIVE_PATH, "video".equals(mode) ? Environment.DIRECTORY_MOVIES + "/Sonora" : Environment.DIRECTORY_MUSIC + "/Sonora");
+                          cv.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/" + subFolder);
                           cv.put(MediaStore.MediaColumns.IS_PENDING, 1);
 
-                          Uri collection = "video".equals(mode)
-                              ? MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-                              : MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY);
+                          Uri collection = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY);
                           try {
                               mediaStoreUri = cr.insert(collection, cv);
                               if (mediaStoreUri != null) {
@@ -1246,8 +1348,8 @@ jobs:
                           }
                       } else {
                           File pubDir = new File(
-                              Environment.getExternalStoragePublicDirectory("video".equals(mode) ? Environment.DIRECTORY_MOVIES : Environment.DIRECTORY_MUSIC),
-                              "Sonora"
+                              Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                              subFolder
                           );
                           if (pubDir.exists() || pubDir.mkdirs()) {
                               targetFile = new File(pubDir, safeName);
@@ -1256,17 +1358,17 @@ jobs:
                           }
                       }
 
-                      // Safe fallback 1: app-private external files dir (if mounted)
+                      // Safe fallback 1: app-private external Downloads dir (if mounted)
                       if (out == null) {
                           try {
-                              File privBase = ctx.getExternalFilesDir("video".equals(mode) ? Environment.DIRECTORY_MOVIES : Environment.DIRECTORY_MUSIC);
+                              File privBase = ctx.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
                               if (privBase != null) {
-                                  File privDir = new File(privBase, "Sonora");
+                                  File privDir = new File(privBase, subFolder);
                                   if (privDir.exists() || privDir.mkdirs()) {
                                       targetFile = new File(privDir, safeName);
                                       out = new FileOutputStream(targetFile);
                                       finalLocalUri = Uri.fromFile(targetFile).toString();
-                                      displayPath = "Sonora/" + safeName;
+                                      displayPath = subFolder + "/" + safeName;
                                   }
                               }
                           } catch (Exception ignored) {
@@ -1910,6 +2012,17 @@ jobs:
               }
 
               @Override
+              public void onPause() {
+                  super.onPause();
+                  try {
+                      // Keep WebView JS timers alive so lyrics/playback sync continues cleanly when minimized or screen locks
+                      if (getBridge() != null && getBridge().getWebView() != null) {
+                          getBridge().getWebView().resumeTimers();
+                      }
+                  } catch (Throwable ignored) {}
+              }
+
+              @Override
               public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
                   try {
                       super.onRequestPermissionsResult(requestCode, permissions, grantResults);
@@ -1925,6 +2038,9 @@ jobs:
                           }
                           if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_MEDIA_VIDEO) != PackageManager.PERMISSION_GRANTED) {
                               needed.add(Manifest.permission.READ_MEDIA_VIDEO);
+                          }
+                          if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_MEDIA_IMAGES) != PackageManager.PERMISSION_GRANTED) {
+                              needed.add(Manifest.permission.READ_MEDIA_IMAGES);
                           }
                           if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
                               needed.add(Manifest.permission.POST_NOTIFICATIONS);
@@ -1948,6 +2064,7 @@ jobs:
                   try {
                       if (getBridge() != null && getBridge().getWebView() != null) {
                           WebView webView = getBridge().getWebView();
+                          webView.setBackgroundColor(0xFF121212);
                           WebSettings settings = webView.getSettings();
                           settings.setJavaScriptEnabled(true);
                           settings.setDomStorageEnabled(true);

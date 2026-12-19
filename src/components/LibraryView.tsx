@@ -48,6 +48,8 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   const [newPlDesc, setNewPlDesc] = useState('');
 
   const filteredTracks = tracks.filter((t) => {
+    if (t.isFullTrack === false) return false;
+    if (!t.isLocalImport && t.duration > 0 && t.duration <= 35) return false;
     if (filter === 'favorites') return t.isFavorite;
     if (filter === 'videos') return t.hasVideo;
     if (filter === 'local') return t.isLocalImport || t.isDownloaded;
@@ -270,16 +272,15 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                     >
                       <Download className="w-4 h-4" />
                     </button>
-                    {track.isLocalImport && (
-                      <button
-                        type="button"
-                        onClick={() => onDeleteTrack(track.id)}
-                        aria-label="Eliminar archivo importado"
-                        className="min-w-[40px] min-h-[40px] flex items-center justify-center text-zinc-400 hover:text-rose-400"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
-                    )}
+                    <button
+                      type="button"
+                      onClick={() => onDeleteTrack(track.id)}
+                      aria-label={`Eliminar ${track.title}`}
+                      title="Eliminar canción"
+                      className="min-w-[40px] min-h-[40px] flex items-center justify-center text-zinc-400 hover:text-rose-400 transition-colors"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
                   </div>
                 </div>
               );

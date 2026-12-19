@@ -1846,6 +1846,19 @@ npx @bubblewrap/cli build
 
   // Proxy external media (supports Range + HLS playlist URL rewriting)
   app.get('/api/proxy', async (req, res) => {
+    const upstreamCtrl = new AbortController();
+    const onClientClose = () => {
+      if (!res.writableEnded) {
+        try {
+          upstreamCtrl.abort();
+        } catch {
+          // ignore
+        }
+      }
+    };
+    req.on('close', onClientClose);
+    res.on('close', onClientClose);
+
     try {
       const rawUrl = String(req.query.url || '');
       if (!rawUrl) {
@@ -1855,16 +1868,24 @@ npx @bubblewrap/cli build
       const parsed = await validateExternalUrl(rawUrl);
       const forwardHeaders: Record<string, string> = {
         'User-Agent': 'SonoraMediaClient/1.0',
+        'Accept': '*/*',
       };
       if (req.headers.range) {
         forwardHeaders['Range'] = String(req.headers.range);
       }
 
-      const upstream = await fetch(parsed.toString(), { headers: forwardHeaders });
+      const upstream = await fetch(parsed.toString(), {
+        headers: forwardHeaders,
+        signal: upstreamCtrl.signal,
+      });
       if (!upstream.ok && upstream.status !== 206) {
         res.status(upstream.status).json({ error: `Error remoto ${upstream.status}` });
         return;
       }
+
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Accept-Ranges, Content-Type');
+      res.setHeader('Cache-Control', 'no-store');
 
       const contentType = upstream.headers.get('content-type') || 'application/octet-stream';
       const isPlaylist =
@@ -1898,7 +1919,7 @@ npx @bubblewrap/cli build
       const len = upstream.headers.get('content-length');
       if (len) res.setHeader('Content-Length', len);
       const acceptRanges = upstream.headers.get('accept-ranges');
-      if (acceptRanges) res.setHeader('Accept-Ranges', acceptRanges);
+      res.setHeader('Accept-Ranges', acceptRanges || 'bytes');
       const contentRange = upstream.headers.get('content-range');
       if (contentRange) res.setHeader('Content-Range', contentRange);
 
@@ -1913,25 +1934,48 @@ npx @bubblewrap/cli build
       }
 
       const reader = upstream.body.getReader();
-      req.on('close', () => {
+      upstreamCtrl.signal.addEventListener('abort', () => {
         reader.cancel().catch(() => {});
-      });
+      }, { once: true });
 
       while (true) {
+        if (res.destroyed || res.writableEnded || upstreamCtrl.signal.aborted) {
+          reader.cancel().catch(() => {});
+          break;
+        }
         const { done, value } = await reader.read();
         if (done) break;
-        if (value) {
-          res.write(Buffer.from(value));
+        if (value && !res.destroyed && !res.writableEnded) {
+          const canContinue = res.write(Buffer.from(value));
+          if (!canContinue && !res.destroyed && !res.writableEnded) {
+            await new Promise<void>((resolve) => {
+              const finish = () => {
+                res.off('drain', finish);
+                res.off('close', finish);
+                resolve();
+              };
+              res.once('drain', finish);
+              res.once('close', finish);
+            });
+          }
         }
       }
-      res.end();
+      if (!res.destroyed && !res.writableEnded) {
+        res.end();
+      }
     } catch (err) {
+      if (upstreamCtrl.signal.aborted || res.destroyed || res.writableEnded) {
+        return;
+      }
       const msg = err instanceof Error ? err.message : 'Error al transmitir medio.';
       if (!res.headersSent) {
         res.status(400).json({ error: msg });
       } else {
         res.end();
       }
+    } finally {
+      req.off('close', onClientClose);
+      res.off('close', onClientClose);
     }
   });
 

@@ -1,17 +1,30 @@
 import React from 'react';
-import { Heart, Pause, Play, SkipBack, SkipForward, Sliders, Maximize2 } from 'lucide-react';
+import {
+  AlignLeft,
+  Check,
+  Maximize2,
+  Pause,
+  Play,
+  Plus,
+  SkipBack,
+  SkipForward,
+  Sliders,
+} from 'lucide-react';
 import { MediaItem } from '../types/media';
+import { GlowingPlayButton } from './GlowingPlayButton';
 
 interface MiniPlayerProps {
   track: MediaItem | null;
   isPlaying: boolean;
   currentTime: number;
   duration: number;
+  playButtonSkinId?: string;
   onTogglePlay: () => void;
   onToggleFavorite: (id: string) => void;
   onNext: () => void;
   onPrev: () => void;
   onOpenFull: () => void;
+  onOpenLyrics: () => void;
   onOpenEq: () => void;
 }
 
@@ -27,11 +40,13 @@ export const MiniPlayer: React.FC<MiniPlayerProps> = ({
   isPlaying,
   currentTime,
   duration,
+  playButtonSkinId,
   onTogglePlay,
   onToggleFavorite,
   onNext,
   onPrev,
   onOpenFull,
+  onOpenLyrics,
   onOpenEq,
 }) => {
   if (!track) return null;
@@ -41,55 +56,69 @@ export const MiniPlayer: React.FC<MiniPlayerProps> = ({
 
   return (
     <>
-      {/* Mobile Floating Mini-Player (just above 60px bottom tab bar) */}
+      {/* Mobile Floating Mini-Player matching reference screenshots */}
       <div className="lg:hidden fixed bottom-[64px] left-2 right-2 z-30">
         <div
           onClick={onOpenFull}
           role="button"
           tabIndex={0}
           onKeyDown={(e) => e.key === 'Enter' && onOpenFull()}
-          className="relative flex items-center justify-between gap-3 h-[56px] px-2.5 rounded-xl bg-[#222222]/95 backdrop-blur-md border border-white/10 shadow-2xl cursor-pointer overflow-hidden"
+          className="relative flex items-center justify-between gap-2.5 h-[58px] px-2.5 rounded-xl bg-[#272729]/95 backdrop-blur-md border border-white/10 shadow-[0_10px_30px_rgba(0,0,0,0.55)] cursor-pointer overflow-hidden"
         >
           <div className="flex items-center gap-2.5 min-w-0 flex-1">
             <img
               src={track.coverUrl}
               alt={track.title}
               referrerPolicy="no-referrer"
-              className="w-10 h-10 rounded-lg object-cover bg-[#181818] shrink-0"
+              className="w-10 h-10 rounded-md object-cover bg-[#181818] shrink-0"
             />
             <div className="min-w-0 flex-1 overflow-hidden">
               <div className="whitespace-nowrap overflow-hidden">
-                <p className={`text-sm font-semibold text-white ${isLongTitle ? 'animate-marquee' : 'truncate'}`}>
+                <p className={`text-[13px] font-bold text-white leading-tight ${isLongTitle ? 'animate-marquee' : 'truncate'}`}>
                   {track.title}
                 </p>
               </div>
-              <p className="text-xs text-zinc-400 truncate">{track.artist}</p>
+              <p className="text-[11px] text-zinc-300/85 truncate leading-tight mt-0.5">{track.artist}</p>
             </div>
           </div>
 
-          <div className="flex items-center gap-0.5 shrink-0" onClick={(e) => e.stopPropagation()}>
+          <div className="flex items-center gap-1 shrink-0" onClick={(e) => e.stopPropagation()}>
+            <button
+              type="button"
+              onClick={onOpenLyrics}
+              aria-label="Ver letra"
+              className="min-w-[36px] min-h-[40px] flex items-center justify-center text-zinc-300 hover:text-white"
+            >
+              <AlignLeft className="w-4 h-4" />
+            </button>
             <button
               type="button"
               onClick={() => onToggleFavorite(track.id)}
-              aria-label="Favorito"
-              className="min-w-[44px] min-h-[44px] flex items-center justify-center text-zinc-300 hover:text-white"
+              aria-label={track.isFavorite ? 'Quitar de biblioteca' : 'Guardar en biblioteca'}
+              className="min-w-[36px] min-h-[40px] flex items-center justify-center text-zinc-200 hover:text-white"
             >
-              <Heart
-                className={`w-5 h-5 ${track.isFavorite ? 'fill-[var(--sonora-accent)] text-[var(--sonora-accent)]' : ''}`}
-              />
+              <span
+                className={`w-6 h-6 rounded-full border-[1.75px] flex items-center justify-center transition-colors ${
+                  track.isFavorite
+                    ? 'border-[var(--sonora-accent)] bg-[var(--sonora-accent)] text-black'
+                    : 'border-zinc-300/85 text-white'
+                }`}
+              >
+                {track.isFavorite ? <Check className="w-3.5 h-3.5 stroke-[3]" /> : <Plus className="w-3.5 h-3.5 stroke-[2.5]" />}
+              </span>
             </button>
             <button
               type="button"
               onClick={onTogglePlay}
               aria-label={isPlaying ? 'Pausar' : 'Reproducir'}
-              className="min-w-[44px] min-h-[44px] flex items-center justify-center text-white"
+              className="min-w-[40px] min-h-[40px] flex items-center justify-center text-white"
             >
-              {isPlaying ? <Pause className="w-5 h-5 fill-current" /> : <Play className="w-5 h-5 fill-current" />}
+              {isPlaying ? <Pause className="w-5 h-5 fill-current" /> : <Play className="w-5 h-5 fill-current ml-0.5" />}
             </button>
           </div>
 
           {/* Minimal bottom progress bar */}
-          <div className="absolute bottom-0 left-2 right-2 h-[2px] bg-white/15 rounded-full overflow-hidden">
+          <div className="absolute bottom-0 left-2 right-2 h-[2px] bg-white/20 rounded-full overflow-hidden">
             <div
               className="h-full transition-[width] duration-200"
               style={{ width: `${progress}%`, backgroundColor: 'var(--sonora-accent)' }}
@@ -127,11 +156,17 @@ export const MiniPlayer: React.FC<MiniPlayerProps> = ({
               onToggleFavorite(track.id);
             }}
             aria-label="Favorito"
-            className="min-w-[40px] min-h-[40px] flex items-center justify-center text-zinc-400 hover:text-white shrink-0"
+            className="min-w-[40px] min-h-[40px] flex items-center justify-center text-zinc-300 hover:text-white shrink-0"
           >
-            <Heart
-              className={`w-4 h-4 ${track.isFavorite ? 'fill-[var(--sonora-accent)] text-[var(--sonora-accent)]' : ''}`}
-            />
+            <span
+              className={`w-6 h-6 rounded-full border-[1.75px] flex items-center justify-center transition-colors ${
+                track.isFavorite
+                  ? 'border-[var(--sonora-accent)] bg-[var(--sonora-accent)] text-black'
+                  : 'border-zinc-400 text-zinc-200 hover:border-white'
+              }`}
+            >
+              {track.isFavorite ? <Check className="w-3.5 h-3.5 stroke-[3]" /> : <Plus className="w-3.5 h-3.5" />}
+            </span>
           </button>
         </div>
 
@@ -146,14 +181,12 @@ export const MiniPlayer: React.FC<MiniPlayerProps> = ({
             >
               <SkipBack className="w-5 h-5 fill-current" />
             </button>
-            <button
-              type="button"
-              onClick={onTogglePlay}
-              aria-label={isPlaying ? 'Pausar' : 'Reproducir'}
-              className="w-9 h-9 rounded-full bg-white text-black flex items-center justify-center hover:scale-105 transition-transform"
-            >
-              {isPlaying ? <Pause className="w-4 h-4 fill-current" /> : <Play className="w-4 h-4 fill-current ml-0.5" />}
-            </button>
+            <GlowingPlayButton
+              skinId={playButtonSkinId}
+              isPlaying={isPlaying}
+              size="sm"
+              onClick={() => onTogglePlay()}
+            />
             <button
               type="button"
               onClick={onNext}
@@ -180,8 +213,16 @@ export const MiniPlayer: React.FC<MiniPlayerProps> = ({
           </div>
         </div>
 
-        {/* Right: Quick EQ & Fullscreen */}
+        {/* Right: Quick Lyrics, EQ & Fullscreen */}
         <div className="flex items-center justify-end gap-2 w-[30%]">
+          <button
+            type="button"
+            onClick={onOpenLyrics}
+            className="min-h-[38px] px-3 rounded-lg bg-[#242424] hover:bg-[#303030] text-xs font-semibold text-zinc-200 flex items-center gap-1.5 transition-colors whitespace-nowrap"
+          >
+            <AlignLeft className="w-3.5 h-3.5 text-[var(--sonora-accent)]" />
+            <span>Letras</span>
+          </button>
           <button
             type="button"
             onClick={onOpenEq}

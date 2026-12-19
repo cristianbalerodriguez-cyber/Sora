@@ -69,9 +69,158 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .animate-marquee {
-    animation: none;
+  .animate-marquee,
+  .sonora-play-pulse,
+  .sonora-play-flow,
+  .sonora-play-fire,
+  .sonora-play-shimmer,
+  .sonora-ring-spin,
+  .sonora-avatar-glow,
+  .sonora-avatar-rgb,
+  .sonora-avatar-aurora,
+  .sonora-avatar-shimmer,
+  .sonora-eq-bar {
+    animation: none !important;
   }
+}
+
+/* Glowing & animated Play button skins */
+@keyframes sonora-play-pulse-anim {
+  0%, 100% {
+    transform: scale(1);
+    filter: brightness(1) drop-shadow(0 0 8px var(--btn-glow, rgba(29, 185, 84, 0.7)));
+  }
+  50% {
+    transform: scale(1.045);
+    filter: brightness(1.18) drop-shadow(0 0 20px var(--btn-glow, rgba(29, 185, 84, 0.95)));
+  }
+}
+
+@keyframes sonora-play-flow-anim {
+  0% {
+    background-position: 0% 50%;
+    filter: brightness(1.02) drop-shadow(0 0 12px var(--btn-glow, rgba(168, 85, 247, 0.8)));
+  }
+  50% {
+    background-position: 100% 50%;
+    filter: brightness(1.16) drop-shadow(0 0 22px var(--btn-glow, rgba(56, 189, 248, 0.95)));
+  }
+  100% {
+    background-position: 0% 50%;
+    filter: brightness(1.02) drop-shadow(0 0 12px var(--btn-glow, rgba(168, 85, 247, 0.8)));
+  }
+}
+
+@keyframes sonora-play-fire-anim {
+  0%, 100% {
+    transform: scale(1);
+    filter: brightness(1.05) drop-shadow(0 0 10px rgba(249, 115, 22, 0.85));
+  }
+  33% {
+    transform: scale(1.04);
+    filter: brightness(1.22) drop-shadow(0 0 22px rgba(250, 204, 21, 0.95));
+  }
+  66% {
+    transform: scale(1.02);
+    filter: brightness(1.12) drop-shadow(0 0 16px rgba(220, 38, 38, 0.9));
+  }
+}
+
+@keyframes sonora-play-shimmer-anim {
+  0% {
+    background-position: 0% 50%;
+    filter: brightness(1.02) drop-shadow(0 0 10px rgba(250, 204, 21, 0.7));
+  }
+  50% {
+    background-position: 100% 50%;
+    filter: brightness(1.22) drop-shadow(0 0 22px rgba(254, 240, 138, 0.95));
+  }
+  100% {
+    background-position: 0% 50%;
+    filter: brightness(1.02) drop-shadow(0 0 10px rgba(250, 204, 21, 0.7));
+  }
+}
+
+@keyframes sonora-ring-spin-anim {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
+.sonora-play-pulse {
+  animation: sonora-play-pulse-anim 1.9s ease-in-out infinite;
+}
+
+.sonora-play-flow {
+  background-size: 220% 220% !important;
+  animation: sonora-play-flow-anim 3.2s ease infinite;
+}
+
+.sonora-play-fire {
+  background-size: 180% 180% !important;
+  animation: sonora-play-fire-anim 1.45s ease-in-out infinite;
+}
+
+.sonora-play-shimmer {
+  background-size: 220% 220% !important;
+  animation: sonora-play-shimmer-anim 2.6s ease-in-out infinite;
+}
+
+.sonora-ring-spin {
+  animation: sonora-ring-spin-anim 3.2s linear infinite;
+}
+
+.sonora-play-ring-emerald {
+  background: conic-gradient(from 0deg, transparent, #22C55E, #4ADE80, transparent, #10B981);
+}
+.sonora-play-ring-rgb {
+  background: conic-gradient(from 0deg, #22D3EE, #A855F7, #F43F5E, #FACC15, #22C55E, #22D3EE);
+}
+.sonora-play-ring-aurora {
+  background: conic-gradient(from 0deg, #2DD4BF, #38BDF8, #8B5CF6, transparent, #2DD4BF);
+}
+.sonora-play-ring-fire {
+  background: conic-gradient(from 0deg, #FDE047, #F97316, #DC2626, transparent, #FDE047);
+}
+.sonora-play-ring-cyber {
+  background: conic-gradient(from 0deg, #22D3EE, #3B82F6, #EC4899, transparent, #22D3EE);
+}
+.sonora-play-ring-gold {
+  background: conic-gradient(from 0deg, #FEF08A, #EAB308, transparent, #FEF08A, #CA8A04);
+}
+.sonora-play-ring-galaxy {
+  background: conic-gradient(from 0deg, #818CF8, #9333EA, #EC4899, transparent, #818CF8);
+}
+
+/* Avatar skin animations */
+@keyframes sonora-avatar-glow-anim {
+  0%, 100% { filter: drop-shadow(0 0 3px var(--avatar-ring, rgba(56, 189, 248, 0.55))); }
+  50% { filter: drop-shadow(0 0 11px var(--avatar-ring, rgba(56, 189, 248, 0.9))); }
+}
+
+.sonora-avatar-glow {
+  animation: sonora-avatar-glow-anim 2.2s ease-in-out infinite;
+}
+.sonora-avatar-rgb {
+  animation: sonora-ring-spin-anim 6s linear infinite;
+}
+.sonora-avatar-aurora {
+  background-size: 200% 200% !important;
+  animation: sonora-play-flow-anim 4s ease infinite;
+}
+.sonora-avatar-shimmer {
+  background-size: 200% 200% !important;
+  animation: sonora-play-shimmer-anim 3s ease-in-out infinite;
+}
+
+/* Mini animated equalizer bars inside active playing cards */
+@keyframes sonora-eq-bounce {
+  0%, 100% { transform: scaleY(0.35); }
+  50% { transform: scaleY(1); }
+}
+
+.sonora-eq-bar {
+  transform-origin: bottom;
+  animation: sonora-eq-bounce 0.85s ease-in-out infinite;
 }
 
 /* Custom sleek range inputs for scrubber and equalizer */

@@ -40,7 +40,20 @@ import {
   saveKvBlob,
   getKvBlobUrl,
   deleteKvBlob,
+  loadAvatarDataUrl,
+  saveAvatarDataUrl,
+  deleteAvatarDataUrl,
+  loadBgDataUrl,
+  saveBgDataUrl,
+  deleteBgDataUrl,
+  loadDismissedTrackIds,
+  saveDismissedTrackIds,
 } from './services/db';
+import {
+  fetchRealtimeTrendingSongs,
+  getRealtimeContext,
+  TimeContextInfo,
+} from './services/trendingApi';
 import { sonoraDsp } from './services/audioEngine';
 import {
   isBackendAvailable,
@@ -82,6 +95,7 @@ import { EqualizerModal } from './components/EqualizerModal';
 import { DownloadSheetTarget, FormatQualitySheet } from './components/FormatQualitySheet';
 import { MetadataEditorModal } from './components/MetadataEditorModal';
 import { SettingsAndArchModal } from './components/SettingsAndArchModal';
+import { ReleaseDetailModal } from './components/ReleaseDetailModal';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
 
 interface YTPlayerInstance {
@@ -124,7 +138,9 @@ export default function App() {
   const [vaultItems, setVaultItems] = useState<VaultEntry[]>([]);
   const [vaultBytes, setVaultBytes] = useState<number>(0);
   const [mediaPermission, setMediaPermission] = useState<PermissionState>('prompt');
-  const [customBgImageUrl, setCustomBgImageUrl] = useState<string | null>(null);
+  const [customBgImageUrl, setCustomBgImageUrl] = useState<string | null>(() => loadBgDataUrl());
+  const [customAvatarImageUrl, setCustomAvatarImageUrl] = useState<string | null>(() => loadAvatarDataUrl());
+  const [detailTrack, setDetailTrack] = useState<MediaItem | null>(null);
 
   const [notifications, setNotifications] = useState<NotificationItem[]>([
     {
@@ -146,6 +162,7 @@ export default function App() {
   const [repeat, setRepeat] = useState<RepeatMode>('off');
 
   const [fullPlayerOpen, setFullPlayerOpen] = useState(false);
+  const [fullPlayerOpenLyrics, setFullPlayerOpenLyrics] = useState(false);
   const [eqOpen, setEqOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsInitialSection, setSettingsInitialSection] = useState<'settings' | 'apk' | 'architecture'>('settings');
@@ -156,6 +173,10 @@ export default function App() {
   const [downloadTarget, setDownloadTarget] = useState<DownloadSheetTarget | null>(null);
   const [editingTrack, setEditingTrack] = useState<MediaItem | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [dismissedIds, setDismissedIds] = useState<string[]>(() => loadDismissedTrackIds());
+  const [trendingContext, setTrendingContext] = useState<TimeContextInfo>(() => getRealtimeContext());
+  const [trendingTracks, setTrendingTracks] = useState<MediaItem[]>([]);
+  const [loadingTrending, setLoadingTrending] = useState<boolean>(true);
   const toastTimerRef = useRef<number | null>(null);
   const hasUserPlayedRef = useRef(false);
 
@@ -178,8 +199,14 @@ export default function App() {
   const blobUrlCacheRef = useRef<Map<string, string>>(new Map());
 
   const currentTrack = useMemo(
-    () => tracks.find((t) => t.id === currentTrackId) || tracks[0] || null,
-    [tracks, currentTrackId]
+    () =>
+      tracks.find((t) => t.id === currentTrackId) ||
+      queue.find((t) => t.id === currentTrackId) ||
+      trendingTracks.find((t) => t.id === currentTrackId) ||
+      tracks[0] ||
+      trendingTracks[0] ||
+      null,
+    [tracks, queue, trendingTracks, currentTrackId]
   );
 
   const isYoutubePlayback = Boolean(currentTrack?.youtubeId && !currentTrack.audioUrl);
@@ -224,6 +251,7 @@ export default function App() {
         setTracks((prev) => {
           const byId = new Map(prev.map((t) => [t.id, t]));
           for (const v of items) {
+            if (v.isFullTrack === false || (v.duration > 0 && v.duration <= 35)) continue;
             const fileUrl = `/api/vault/file/${encodeURIComponent(v.filename)}`;
             const existing = byId.get(v.id);
             byId.set(v.id, {
@@ -259,33 +287,197 @@ export default function App() {
     }
   }, []);
 
+  const loadTrending = useCallback(
+    async (forceRefresh = false, customDismissed?: string[]) => {
+      setLoadingTrending(true);
+      try {
+        const dismissedSet = new Set(customDismissed ?? dismissedIds);
+        const { context, tracks: live } = await fetchRealtimeTrendingSongs({
+          forceRefresh,
+          dismissedIds: dismissedSet,
+        });
+        setTrendingContext(context);
+        setTrendingTracks(live);
+        // Set first live real-time track in mini-player metadata (paused) only if user has no tracks yet
+        if (live.length > 0) {
+          setCurrentTrackId((prev) => prev || live[0].id);
+          setQueue((prev) => (prev.length === 0 ? live : prev));
+        }
+      } catch {
+        // Keep existing list on temporary offline error
+      } finally {
+        setLoadingTrending(false);
+      }
+    },
+    [dismissedIds]
+  );
+
   useEffect(() => {
     refreshStorageStats();
     fetchVault();
     checkMediaDownloadPermissions().then(setMediaPermission);
-    getKvBlobUrl('home_bg_image').then((url) => {
-      if (url) setCustomBgImageUrl(url);
-    });
+    if (!loadBgDataUrl()) {
+      getKvBlobUrl('home_bg_image').then((url) => {
+        if (url) setCustomBgImageUrl(url);
+      });
+    }
+    if (!loadAvatarDataUrl()) {
+      getKvBlobUrl('user_avatar_image').then((url) => {
+        if (url) setCustomAvatarImageUrl(url);
+      });
+    }
+    loadTrending(false);
+    // Keep live time label updated and refresh automatically when day period changes
+    const timer = window.setInterval(() => {
+      const nextCtx = getRealtimeContext();
+      setTrendingContext((prev) => {
+        if (prev.period !== nextCtx.period) {
+          loadTrending(false);
+        }
+        return nextCtx;
+      });
+    }, 60_000);
+    return () => window.clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [refreshStorageStats, fetchVault]);
 
-  const handleUploadBgImage = useCallback(async (file: File) => {
-    try {
-      await saveKvBlob('home_bg_image', file);
-      const url = URL.createObjectURL(file);
-      setCustomBgImageUrl((prev) => {
-        if (prev && prev.startsWith('blob:')) URL.revokeObjectURL(prev);
-        return url;
-      });
-      setAppSettings((prev) => ({
-        ...prev,
-        homeBgType: 'image',
-      }));
-    } catch {
-      // ignore storage failure
-    }
-  }, []);
+  const readFileAsDataUrl = useCallback(
+    (f: File): Promise<string> =>
+      new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        const timer = window.setTimeout(() => {
+          reader.abort();
+          reject(new Error('timeout'));
+        }, 9000);
+        reader.onload = () => {
+          window.clearTimeout(timer);
+          if (typeof reader.result === 'string') resolve(reader.result);
+          else reject(new Error('empty'));
+        };
+        reader.onerror = () => {
+          window.clearTimeout(timer);
+          reject(reader.error || new Error('read-error'));
+        };
+        reader.readAsDataURL(f);
+      }),
+    []
+  );
+
+  const compressImageDataUrl = useCallback(
+    (srcDataUrl: string, opts: { maxSize: number; square?: boolean; quality?: number }): Promise<string> =>
+      new Promise((resolve, reject) => {
+        const img = new Image();
+        const timer = window.setTimeout(() => {
+          reject(new Error('img-timeout'));
+        }, 7000);
+        img.onload = () => {
+          window.clearTimeout(timer);
+          try {
+            const w = img.naturalWidth || img.width;
+            const h = img.naturalHeight || img.height;
+            if (!w || !h) {
+              resolve(srcDataUrl);
+              return;
+            }
+            const canvas = document.createElement('canvas');
+            const ctx = canvas.getContext('2d');
+            if (!ctx) {
+              resolve(srcDataUrl);
+              return;
+            }
+            if (opts.square) {
+              const side = Math.min(w, h);
+              const sx = (w - side) / 2;
+              const sy = (h - side) / 2;
+              canvas.width = opts.maxSize;
+              canvas.height = opts.maxSize;
+              ctx.fillStyle = '#181818';
+              ctx.fillRect(0, 0, opts.maxSize, opts.maxSize);
+              ctx.drawImage(img, sx, sy, side, side, 0, 0, opts.maxSize, opts.maxSize);
+            } else {
+              const scale = Math.min(1, opts.maxSize / Math.max(w, h));
+              const dw = Math.max(1, Math.round(w * scale));
+              const dh = Math.max(1, Math.round(h * scale));
+              canvas.width = dw;
+              canvas.height = dh;
+              ctx.fillStyle = '#121212';
+              ctx.fillRect(0, 0, dw, dh);
+              ctx.drawImage(img, 0, 0, dw, dh);
+            }
+            const compressed = canvas.toDataURL('image/jpeg', opts.quality ?? 0.82);
+            resolve(compressed || srcDataUrl);
+          } catch {
+            resolve(srcDataUrl);
+          }
+        };
+        img.onerror = () => {
+          window.clearTimeout(timer);
+          reject(new Error('img-error'));
+        };
+        img.src = srcDataUrl;
+      }),
+    []
+  );
+
+  const handleUploadBgImage = useCallback(
+    async (file: File): Promise<boolean> => {
+      try {
+        const rawDataUrl = await readFileAsDataUrl(file);
+        let finalDataUrl = rawDataUrl;
+        if (file.type !== 'image/svg+xml' && file.type !== 'image/gif') {
+          try {
+            finalDataUrl = await compressImageDataUrl(rawDataUrl, {
+              maxSize: 1080,
+              square: false,
+              quality: 0.78,
+            });
+          } catch {
+            finalDataUrl = rawDataUrl;
+          }
+        }
+
+        const savedLocal = saveBgDataUrl(finalDataUrl);
+        if (!savedLocal) {
+          await saveKvBlob('home_bg_image', file);
+        } else {
+          deleteKvBlob('home_bg_image').catch(() => {});
+        }
+
+        setCustomBgImageUrl((prev) => {
+          if (prev && prev.startsWith('blob:')) URL.revokeObjectURL(prev);
+          return finalDataUrl;
+        });
+        setAppSettings((prev) => ({
+          ...prev,
+          homeBgType: 'image',
+        }));
+        showToast('Fondo de pantalla actualizado');
+        return true;
+      } catch {
+        try {
+          await saveKvBlob('home_bg_image', file);
+          const url = URL.createObjectURL(file);
+          setCustomBgImageUrl((prev) => {
+            if (prev && prev.startsWith('blob:')) URL.revokeObjectURL(prev);
+            return url;
+          });
+          setAppSettings((prev) => ({
+            ...prev,
+            homeBgType: 'image',
+          }));
+          showToast('Fondo de pantalla actualizado');
+          return true;
+        } catch {
+          showToast('No se pudo cargar esa imagen de fondo');
+          return false;
+        }
+      }
+    },
+    [readFileAsDataUrl, compressImageDataUrl, showToast]
+  );
 
   const handleResetBgImage = useCallback(async () => {
+    deleteBgDataUrl();
     await deleteKvBlob('home_bg_image');
     setCustomBgImageUrl((prev) => {
       if (prev && prev.startsWith('blob:')) URL.revokeObjectURL(prev);
@@ -299,7 +491,81 @@ export default function App() {
       homeBgDim: 55,
       homeBgBlur: 0,
     }));
-  }, []);
+    showToast('Fondo restablecido');
+  }, [showToast]);
+
+  const handleUploadAvatarImage = useCallback(
+    async (file: File): Promise<boolean> => {
+      try {
+        const rawDataUrl = await readFileAsDataUrl(file);
+        let finalDataUrl = rawDataUrl;
+
+        // Center-crop and compress camera/gallery photos so WebView never freezes or exceeds quota
+        if (file.type !== 'image/svg+xml' && file.type !== 'image/gif') {
+          try {
+            finalDataUrl = await compressImageDataUrl(rawDataUrl, {
+              maxSize: 256,
+              square: true,
+              quality: 0.85,
+            });
+          } catch {
+            finalDataUrl = rawDataUrl;
+          }
+        }
+
+        const savedLocal = saveAvatarDataUrl(finalDataUrl);
+        if (!savedLocal) {
+          await saveKvBlob('user_avatar_image', file);
+        } else {
+          deleteKvBlob('user_avatar_image').catch(() => {});
+        }
+
+        setCustomAvatarImageUrl((prev) => {
+          if (prev && prev.startsWith('blob:')) URL.revokeObjectURL(prev);
+          return finalDataUrl;
+        });
+        setAppSettings((prev) => ({
+          ...prev,
+          avatarType: 'image',
+        }));
+        showToast('Foto de perfil actualizada');
+        return true;
+      } catch {
+        try {
+          await saveKvBlob('user_avatar_image', file);
+          const url = URL.createObjectURL(file);
+          setCustomAvatarImageUrl((prev) => {
+            if (prev && prev.startsWith('blob:')) URL.revokeObjectURL(prev);
+            return url;
+          });
+          setAppSettings((prev) => ({
+            ...prev,
+            avatarType: 'image',
+          }));
+          showToast('Foto de perfil actualizada');
+          return true;
+        } catch {
+          showToast('No se pudo cargar esa imagen');
+          return false;
+        }
+      }
+    },
+    [readFileAsDataUrl, compressImageDataUrl, showToast]
+  );
+
+  const handleResetAvatarImage = useCallback(async () => {
+    deleteAvatarDataUrl();
+    await deleteKvBlob('user_avatar_image');
+    setCustomAvatarImageUrl((prev) => {
+      if (prev && prev.startsWith('blob:')) URL.revokeObjectURL(prev);
+      return null;
+    });
+    setAppSettings((prev) => ({
+      ...prev,
+      avatarType: 'skin',
+    }));
+    showToast('Foto eliminada, usando skin');
+  }, [showToast]);
 
   const handleRequestMediaPermissions = useCallback(async () => {
     const next = await requestMediaDownloadPermissions();
@@ -309,18 +575,19 @@ export default function App() {
         id: `perm-${Date.now()}`,
         title:
           next === 'granted'
-            ? 'Permisos multimedia concedidos'
+            ? 'Permisos activados correctamente'
             : 'Permiso pendiente en Android',
         detail:
           next === 'granted'
-            ? 'Ya puedes descargar MP3, audio y videos para escucharlos sin conexión en Sonora y Documents/Sonora.'
-            : 'Si Android no mostró el aviso, habilita Almacenamiento/Multimedia en Ajustes → Aplicaciones → Sonora → Permisos.',
+            ? 'Multimedia, imágenes, notificaciones y descargas listas en Descargas/Sonora/Musica y Videos.'
+            : 'Si Android no mostró el aviso, habilita Almacenamiento/Multimedia y Notificaciones en Ajustes → Aplicaciones → Sonora → Permisos.',
         timestamp: Date.now(),
         read: false,
       },
       ...prev,
     ]);
-  }, []);
+    showToast(next === 'granted' ? 'Permisos activados' : 'Revisa los permisos en Ajustes');
+  }, [showToast]);
 
   // Rehydrate offline IndexedDB blob URLs on boot
   useEffect(() => {
@@ -382,10 +649,68 @@ export default function App() {
     };
   }, [isPlaying, playerMode, fullPlayerOpen, appSettings.keepScreenAwakeVideo]);
 
+  const isNativeAudioActiveRef = useRef<boolean>(false);
+  const nativeLoadedTrackIdRef = useRef<string | null>(null);
+  const nativeLoadedUrlRef = useRef<string | null>(null);
+  const playRequestIdRef = useRef<number>(0);
+  const nativeSwitchPendingRef = useRef<{ trackId: string; until: number } | null>(null);
+  const audioFallbackTriedRef = useRef<Set<string>>(new Set());
+  const resolveAttemptedRef = useRef<Set<string>>(new Set());
+
+  const prepareTrackSwitch = useCallback((nextTrackId: string) => {
+    playRequestIdRef.current += 1;
+    nativeSwitchPendingRef.current = { trackId: nextTrackId, until: Date.now() + 3500 };
+    nativeLoadedTrackIdRef.current = null;
+    nativeLoadedUrlRef.current = null;
+    audioFallbackTriedRef.current.clear();
+
+    if (hlsRef.current) {
+      try {
+        hlsRef.current.destroy();
+      } catch {
+        // ignore
+      }
+      hlsRef.current = null;
+    }
+
+    const audioEl = audioRef.current;
+    if (audioEl) {
+      try {
+        audioEl.pause();
+        audioEl.currentTime = 0;
+        audioEl.volume = 1;
+      } catch {
+        // ignore
+      }
+    }
+
+    const videoEl = videoRef.current;
+    if (videoEl) {
+      try {
+        videoEl.pause();
+        videoEl.currentTime = 0;
+        videoEl.volume = 1;
+      } catch {
+        // ignore
+      }
+    }
+
+    if (ytPlayerRef.current && ytReadyRef.current && typeof ytPlayerRef.current.pauseVideo === 'function') {
+      try {
+        ytPlayerRef.current.pauseVideo();
+      } catch {
+        // ignore
+      }
+    }
+  }, []);
+
   const handleNext = useCallback(() => {
     if (queue.length === 0 || !currentTrack) return;
     if (repeat === 'one') {
-      if (isYoutubePlayback && ytPlayerRef.current && ytReadyRef.current) {
+      if (isNativeAudioActiveRef.current) {
+        nativeSeekAudio(0);
+        nativeResumeAudio();
+      } else if (isYoutubePlayback && ytPlayerRef.current && ytReadyRef.current) {
         if (typeof ytPlayerRef.current.seekTo === 'function') ytPlayerRef.current.seekTo(0, true);
         if (typeof ytPlayerRef.current.playVideo === 'function') ytPlayerRef.current.playVideo();
       } else {
@@ -395,6 +720,7 @@ export default function App() {
           el.play().catch(() => {});
         }
       }
+      setCurrentTime(0);
       return;
     }
     let nextTrack: MediaItem | undefined;
@@ -411,18 +737,22 @@ export default function App() {
       }
     }
     if (nextTrack) {
+      prepareTrackSwitch(nextTrack.id);
       setCurrentTrackId(nextTrack.id);
+      setDuration(nextTrack.duration || 0);
       setIsPlaying(true);
       setCurrentTime(0);
     } else {
       setIsPlaying(false);
     }
-  }, [queue, currentTrack, repeat, shuffle, isYoutubePlayback, getActiveMediaElement]);
+  }, [queue, currentTrack, repeat, shuffle, isYoutubePlayback, getActiveMediaElement, prepareTrackSwitch]);
 
   const handlePrev = useCallback(() => {
     if (queue.length === 0 || !currentTrack) return;
     if (currentTime > 3) {
-      if (isYoutubePlayback && ytPlayerRef.current && ytReadyRef.current) {
+      if (isNativeAudioActiveRef.current) {
+        nativeSeekAudio(0);
+      } else if (isYoutubePlayback && ytPlayerRef.current && ytReadyRef.current) {
         if (typeof ytPlayerRef.current.seekTo === 'function') ytPlayerRef.current.seekTo(0, true);
       } else {
         const el = getActiveMediaElement();
@@ -433,19 +763,18 @@ export default function App() {
     }
     const idx = queue.findIndex((t) => t.id === currentTrack.id);
     const prevIdx = idx <= 0 ? queue.length - 1 : idx - 1;
-    setCurrentTrackId(queue[prevIdx].id);
+    const prevTrack = queue[prevIdx];
+    prepareTrackSwitch(prevTrack.id);
+    setCurrentTrackId(prevTrack.id);
+    setDuration(prevTrack.duration || 0);
     setIsPlaying(true);
     setCurrentTime(0);
-  }, [queue, currentTrack, currentTime, isYoutubePlayback, getActiveMediaElement]);
+  }, [queue, currentTrack, currentTime, isYoutubePlayback, getActiveMediaElement, prepareTrackSwitch]);
 
   const handleTogglePlay = useCallback(() => {
     sonoraDsp.resume();
     setIsPlaying((prev) => !prev);
   }, []);
-
-  const isNativeAudioActiveRef = useRef<boolean>(false);
-  const nativeLoadedTrackIdRef = useRef<string | null>(null);
-  const nativeLoadedUrlRef = useRef<string | null>(null);
 
   const handleSeek = useCallback(
     (seconds: number) => {
@@ -591,10 +920,81 @@ export default function App() {
     nativeSetQueue(playable, idx);
   }, [queue, currentTrack?.id]);
 
+  // Apply EQ changes independently without ever reloading or interrupting active playback
+  useEffect(() => {
+    sonoraDsp.applySettings(eqSettings);
+  }, [eqSettings]);
+
+  // Helper to resolve a missing or broken stream URL on demand
+  const eqSettingsRef = useRef(eqSettings);
+  eqSettingsRef.current = eqSettings;
+
+  const tryResolveTrackStream = useCallback(
+    async (track: MediaItem, mode: 'audio' | 'video', reqId: number) => {
+      const key = `${track.id}:${mode}`;
+      if (resolveAttemptedRef.current.has(key)) return;
+      resolveAttemptedRef.current.add(key);
+
+      try {
+        const resolved = await resolveFullMediaForTrack({
+          youtubeId: track.youtubeId,
+          title: track.title,
+          artist: track.artist,
+          sourceUrl: track.sourceUrl || track.audioUrl,
+          mode,
+          expectedDuration: track.duration,
+        });
+        if (reqId !== playRequestIdRef.current) return;
+        if (!resolved.url) {
+          showToast(`No se pudo cargar "${track.title}"`);
+          return;
+        }
+        const safeUrl =
+          isLocalWebviewWithoutBackend() || /saavncdn\.com/i.test(resolved.url)
+            ? resolved.url
+            : resolved.url.startsWith('/api/proxy')
+              ? resolved.url
+              : `/api/proxy?url=${encodeURIComponent(resolved.url)}`;
+        setTracks((prev) =>
+          prev.map((t) =>
+            t.id === track.id
+              ? {
+                  ...t,
+                  audioUrl: mode === 'audio' ? safeUrl : t.audioUrl || safeUrl,
+                  videoUrl: mode === 'video' ? safeUrl : t.videoUrl,
+                  sourceUrl: t.sourceUrl || resolved.url,
+                  isFullTrack: true,
+                }
+              : t
+          )
+        );
+        setQueue((prev) =>
+          prev.map((t) =>
+            t.id === track.id
+              ? {
+                  ...t,
+                  audioUrl: mode === 'audio' ? safeUrl : t.audioUrl || safeUrl,
+                  videoUrl: mode === 'video' ? safeUrl : t.videoUrl,
+                  sourceUrl: t.sourceUrl || resolved.url,
+                  isFullTrack: true,
+                }
+              : t
+          )
+        );
+      } catch {
+        if (reqId === playRequestIdRef.current) {
+          showToast(`Error al reproducir "${track.title}"`);
+        }
+      }
+    },
+    [showToast]
+  );
+
   // Load Native Android MediaPlayer (background audio) OR HTML5 Audio/Video + HLS.js
   useEffect(() => {
     const audioEl = audioRef.current;
     const videoEl = videoRef.current;
+    const reqId = playRequestIdRef.current;
 
     if (isYoutubePlayback) {
       isNativeAudioActiveRef.current = false;
@@ -611,7 +1011,13 @@ export default function App() {
       ? currentTrack.videoUrl!
       : currentTrack.audioUrl || currentTrack.videoUrl || '';
     const src = resolvePlayableUrl(rawSrc);
-    if (!src) return;
+
+    if (!src) {
+      if (isPlaying) {
+        tryResolveTrackStream(currentTrack, useRealVideoEl ? 'video' : 'audio', reqId);
+      }
+      return;
+    }
 
     // On Android APK: play audio streams & downloaded files NATIVELY inside SonoraMediaService!
     // Continues playing reliably outside the app & screen off with a real advancing notification timer.
@@ -634,6 +1040,7 @@ export default function App() {
         if (trackChanged) {
           nativeLoadedTrackIdRef.current = currentTrack.id;
           nativeLoadedUrlRef.current = src;
+          nativeSwitchPendingRef.current = { trackId: currentTrack.id, until: Date.now() + 3500 };
           nativePlayAudio({
             trackId: currentTrack.id,
             url: src,
@@ -662,19 +1069,44 @@ export default function App() {
       nativeStopAudio();
     }
 
-    if (hlsRef.current) {
-      hlsRef.current.destroy();
-      hlsRef.current = null;
-    }
-
     const activeEl: HTMLMediaElement | null = useRealVideoEl ? videoEl : audioEl;
     const inactiveEl: HTMLMediaElement | null = useRealVideoEl ? audioEl : videoEl;
     if (inactiveEl) inactiveEl.pause();
     if (!activeEl) return;
 
-    const needsLoad = activeEl.getAttribute('data-sonora-src') !== src;
+    const loadedTrackId = activeEl.getAttribute('data-sonora-track-id');
+    const needsLoad =
+      activeEl.getAttribute('data-sonora-src') !== src || loadedTrackId !== currentTrack.id;
+
     if (needsLoad) {
+      if (hlsRef.current) {
+        hlsRef.current.destroy();
+        hlsRef.current = null;
+      }
+
+      // Immediately halt and reset the previous stream so track switching is instant
+      try {
+        activeEl.pause();
+        activeEl.currentTime = 0;
+        activeEl.volume = 1;
+      } catch {
+        // ignore
+      }
+
       activeEl.setAttribute('data-sonora-src', src);
+      activeEl.setAttribute('data-sonora-track-id', currentTrack.id);
+      activeEl.preload = 'auto';
+
+      // Set CORS only for CORS-open streams so third-party hosts don't stall playback
+      const isSameOriginOrLocal =
+        src.startsWith('/') || src.startsWith('blob:') || src.startsWith('data:');
+      const isKnownCorsOpen = /saavncdn\.com|audius\.|archive\.org/i.test(src);
+      if (sonoraDsp.isAttached(activeEl) || isSameOriginOrLocal || isKnownCorsOpen) {
+        activeEl.crossOrigin = 'anonymous';
+      } else {
+        activeEl.removeAttribute('crossorigin');
+      }
+
       if (currentTrack.isHls && Hls.isSupported()) {
         const hls = new Hls();
         hls.loadSource(src);
@@ -682,21 +1114,39 @@ export default function App() {
         hlsRef.current = hls;
       } else {
         activeEl.src = src;
+        try {
+          activeEl.load();
+        } catch {
+          // ignore
+        }
       }
     }
 
-    sonoraDsp.attachElement(activeEl);
-    sonoraDsp.applySettings(eqSettings);
-
     if (isPlaying) {
       sonoraDsp.resume();
-      activeEl.play().catch(() => {});
+      // Attach DSP only when AudioContext is running and source is CORS-enabled so audio is never silenced
+      if (activeEl.crossOrigin === 'anonymous' && sonoraDsp.attachElement(activeEl)) {
+        sonoraDsp.applySettings(eqSettingsRef.current);
+      }
+      const playPromise = activeEl.play();
+      if (playPromise && typeof playPromise.catch === 'function') {
+        playPromise.catch((err) => {
+          if (err && err.name === 'AbortError') return;
+          // Retry once when browser finishes buffering initial bytes
+          const retryPlay = () => {
+            if (isPlayingRef.current && reqId === playRequestIdRef.current) {
+              activeEl.play().catch(() => {});
+            }
+          };
+          activeEl.addEventListener('canplay', retryPlay, { once: true });
+        });
+      }
     } else {
       activeEl.pause();
     }
-  }, [currentTrack, isYoutubePlayback, playerMode, fullPlayerOpen, isPlaying, eqSettings]);
+  }, [currentTrack, isYoutubePlayback, playerMode, fullPlayerOpen, isPlaying, tryResolveTrackStream]);
 
-  // Wire HTML5 media events + Crossfade
+  // Wire HTML5 media events + Crossfade + automatic stream recovery
   useEffect(() => {
     const activeEl = getActiveMediaElement();
     if (!activeEl) return;
@@ -729,6 +1179,50 @@ export default function App() {
       }
     };
 
+    const onPlaying = () => {
+      sonoraDsp.resume();
+      if (activeEl.crossOrigin === 'anonymous' && sonoraDsp.attachElement(activeEl)) {
+        sonoraDsp.applySettings(eqSettingsRef.current);
+      }
+    };
+
+    const onError = () => {
+      if (!currentTrack || !isPlayingRef.current) return;
+      const failingSrc = activeEl.getAttribute('data-sonora-src') || activeEl.src || '';
+      const attemptKey = `${currentTrack.id}:${failingSrc}`;
+      if (audioFallbackTriedRef.current.has(attemptKey)) return;
+      audioFallbackTriedRef.current.add(attemptKey);
+
+      let fallbackUrl = '';
+      if (failingSrc.startsWith('/api/proxy?url=')) {
+        try {
+          fallbackUrl = decodeURIComponent(failingSrc.replace('/api/proxy?url=', ''));
+        } catch {
+          fallbackUrl = '';
+        }
+      } else if (/^https?:\/\//i.test(failingSrc) && !isLocalWebviewWithoutBackend()) {
+        fallbackUrl = `/api/proxy?url=${encodeURIComponent(failingSrc)}`;
+      }
+
+      if (fallbackUrl && fallbackUrl !== failingSrc) {
+        activeEl.setAttribute('data-sonora-src', fallbackUrl);
+        activeEl.src = fallbackUrl;
+        try {
+          activeEl.load();
+        } catch {
+          // ignore
+        }
+        activeEl.play().catch(() => {});
+        return;
+      }
+
+      tryResolveTrackStream(
+        currentTrack,
+        playerMode === 'video' && currentTrack.videoUrl ? 'video' : 'audio',
+        playRequestIdRef.current
+      );
+    };
+
     const onEnded = () => {
       activeEl.volume = 1;
       handleNext();
@@ -736,14 +1230,18 @@ export default function App() {
 
     activeEl.addEventListener('timeupdate', onTimeUpdate);
     activeEl.addEventListener('loadedmetadata', onTimeUpdate);
+    activeEl.addEventListener('playing', onPlaying);
+    activeEl.addEventListener('error', onError);
     activeEl.addEventListener('ended', onEnded);
 
     return () => {
       activeEl.removeEventListener('timeupdate', onTimeUpdate);
       activeEl.removeEventListener('loadedmetadata', onTimeUpdate);
+      activeEl.removeEventListener('playing', onPlaying);
+      activeEl.removeEventListener('error', onError);
       activeEl.removeEventListener('ended', onEnded);
     };
-  }, [getActiveMediaElement, currentTrack, eqSettings.crossfadeSeconds, handleNext]);
+  }, [getActiveMediaElement, currentTrack, eqSettings.crossfadeSeconds, handleNext, playerMode, tryResolveTrackStream]);
 
   // Media Session API (Lock screen & Bluetooth controls)
   useEffect(() => {
@@ -839,6 +1337,10 @@ export default function App() {
     };
 
     const offAction = onNativeMediaAction((ev) => {
+      const pending = nativeSwitchPendingRef.current;
+      if (pending && Date.now() < pending.until && ev.trackId && ev.trackId !== pending.trackId) {
+        return;
+      }
       if (ev.action === 'play') setIsPlaying(true);
       else if (ev.action === 'pause') setIsPlaying(false);
       else if (ev.action === 'next') {
@@ -871,11 +1373,26 @@ export default function App() {
         isNativeAudioActiveRef.current = false;
         nativeLoadedTrackIdRef.current = null;
         nativeLoadedUrlRef.current = null;
+        nativeSwitchPendingRef.current = null;
         nativeHideMediaNotification();
       }
     });
 
     const offTick = onNativePlaybackTick((tick) => {
+      if (!isNativeAudioActiveRef.current) return;
+      const pending = nativeSwitchPendingRef.current;
+      if (pending && Date.now() < pending.until) {
+        // Ignore stale ticks emitted by the previous song while switching tracks
+        if (tick.trackId && tick.trackId !== pending.trackId) {
+          return;
+        }
+        if (tick.trackId === pending.trackId) {
+          nativeSwitchPendingRef.current = null;
+        }
+      } else if (pending && Date.now() >= pending.until) {
+        nativeSwitchPendingRef.current = null;
+      }
+
       if (tick.trackId && tick.trackId !== currentTrackIdRef.current) {
         syncNativeTrackRefs(tick.trackId);
         setCurrentTrackId(tick.trackId);
@@ -986,9 +1503,14 @@ export default function App() {
   }, []);
 
   const handlePlayTrack = useCallback((track: MediaItem, mode: 'audio' | 'video' = 'audio') => {
+    hasUserPlayedRef.current = true;
     sonoraDsp.resume();
+    resolveAttemptedRef.current.delete(`${track.id}:${mode}`);
+    prepareTrackSwitch(track.id);
     setTracks((prev) =>
-      prev.map((t) => (t.id === track.id ? { ...t, lastPlayedAt: Date.now() } : t))
+      prev.some((t) => t.id === track.id)
+        ? prev.map((t) => (t.id === track.id ? { ...t, lastPlayedAt: Date.now() } : t))
+        : [{ ...track, lastPlayedAt: Date.now() }, ...prev]
     );
     setQueue((prev) => (prev.some((q) => q.id === track.id) ? prev : [track, ...prev]));
     setCurrentTrackId(track.id);
@@ -999,7 +1521,7 @@ export default function App() {
     if (mode === 'video') {
       setFullPlayerOpen(true);
     }
-  }, []);
+  }, [prepareTrackSwitch]);
 
   const handlePlayPlaylist = useCallback(
     (playlist: Playlist) => {
@@ -1014,7 +1536,16 @@ export default function App() {
   );
 
   const handleToggleFavorite = useCallback((id: string) => {
-    setTracks((prev) => prev.map((t) => (t.id === id ? { ...t, isFavorite: !t.isFavorite } : t)));
+    setTracks((prev) => {
+      if (prev.some((t) => t.id === id)) {
+        return prev.map((t) => (t.id === id ? { ...t, isFavorite: !t.isFavorite } : t));
+      }
+      const fromTrending = queueRef.current.find((t) => t.id === id);
+      if (fromTrending) {
+        return [{ ...fromTrending, isFavorite: true }, ...prev];
+      }
+      return prev;
+    });
   }, []);
   handleToggleFavoriteRef.current = handleToggleFavorite;
 
@@ -1499,6 +2030,48 @@ export default function App() {
     [refreshStorageStats, showToast]
   );
 
+  const handleDeleteTrack = useCallback(
+    async (id: string) => {
+      try {
+        await deleteMediaBlob(id);
+      } catch {
+        // ignore
+      }
+      setDownloadTasks((prev) => {
+        prev
+          .filter((t) => t.mediaId === id)
+          .forEach((t) => {
+            abortControllersRef.current.get(t.id)?.abort();
+            nativeCancelDownload(t.id);
+          });
+        return prev.filter((t) => t.mediaId !== id);
+      });
+      setDismissedIds((prev) => {
+        if (prev.includes(id)) return prev;
+        const next = [...prev, id];
+        saveDismissedTrackIds(next);
+        return next;
+      });
+      setTrendingTracks((prev) => prev.filter((t) => t.id !== id));
+      setTracks((prev) => prev.filter((t) => t.id !== id));
+      setPlaylists((prev) =>
+        prev.map((pl) => ({ ...pl, trackIds: pl.trackIds.filter((tid) => tid !== id) }))
+      );
+      setQueue((prev) => {
+        const nextQ = prev.filter((t) => t.id !== id);
+        if (currentTrackIdRef.current === id) {
+          setIsPlaying(false);
+          setCurrentTime(0);
+          setCurrentTrackId(nextQ[0]?.id || '');
+        }
+        return nextQ;
+      });
+      refreshStorageStats();
+      showToast('Canción eliminada');
+    },
+    [refreshStorageStats, showToast]
+  );
+
   const handlePauseTask = useCallback((id: string) => {
     abortControllersRef.current.get(id)?.abort();
     nativeCancelDownload(id);
@@ -1555,6 +2128,8 @@ export default function App() {
       const starter = queueTracks[safeIdx];
       hasUserPlayedRef.current = true;
       sonoraDsp.resume();
+      resolveAttemptedRef.current.delete(`${starter.id}:audio`);
+      prepareTrackSwitch(starter.id);
       setTracks((prev) => {
         const existingIds = new Set(prev.map((t) => t.id));
         const additions = queueTracks.filter((t) => !existingIds.has(t.id));
@@ -1568,7 +2143,7 @@ export default function App() {
       setIsPlaying(true);
       showToast(label ? `Reproduciendo ${label}: ${starter.title}` : `Reproduciendo: ${starter.title}`);
     },
-    [showToast]
+    [showToast, prepareTrackSwitch]
   );
 
   const handleCreateAiMixPlaylist = useCallback(
@@ -1591,6 +2166,9 @@ export default function App() {
       ]);
       if (playNow && resolvedTracks.length > 0) {
         hasUserPlayedRef.current = true;
+        sonoraDsp.resume();
+        resolveAttemptedRef.current.delete(`${resolvedTracks[0].id}:audio`);
+        prepareTrackSwitch(resolvedTracks[0].id);
         setQueue(resolvedTracks);
         setCurrentTrackId(resolvedTracks[0].id);
         setPlayerMode('audio');
@@ -1599,7 +2177,7 @@ export default function App() {
         setIsPlaying(true);
       }
     },
-    []
+    [prepareTrackSwitch]
   );
 
   const openDownloadForTrack = (track: MediaItem) => {
@@ -1642,20 +2220,22 @@ export default function App() {
             <img
               src={customBgImageUrl}
               alt=""
-              className="w-full h-full object-cover scale-105"
+              decoding="async"
+              className="w-full h-full object-cover scale-105 will-change-transform transform-gpu"
               style={{
                 filter: appSettings.homeBgBlur > 0 ? `blur(${appSettings.homeBgBlur}px)` : undefined,
+                transform: 'translate3d(0, 0, 0) scale(1.05)',
               }}
             />
             <div
-              className="absolute inset-0 bg-black"
+              className="absolute inset-0 bg-black pointer-events-none"
               style={{ opacity: Math.min(0.9, Math.max(0, appSettings.homeBgDim / 100)) }}
             />
           </>
         )}
       </div>
 
-      <audio ref={audioRef} crossOrigin="anonymous" preload="metadata" />
+      <audio ref={audioRef} preload="auto" playsInline />
 
       {/* Desktop Left Sidebar */}
       <aside className="hidden lg:flex lg:flex-col lg:w-64 lg:fixed lg:inset-y-0 lg:left-0 lg:z-20 bg-[#0A0A0A]/90 backdrop-blur-md border-r border-white/10 p-5 pb-28 justify-between">
@@ -1757,20 +2337,30 @@ export default function App() {
           {activeTab === 'home' && (
             <HomeView
               tracks={tracks}
+              trendingTracks={trendingTracks}
+              trendingContext={trendingContext}
+              loadingTrending={loadingTrending}
               playlists={playlists}
               notifications={notifications}
               currentTrackId={currentTrack?.id}
               isPlaying={isPlaying}
               appSettings={appSettings}
               customBgImageUrl={customBgImageUrl}
+              customAvatarImageUrl={customAvatarImageUrl}
               onChangeAppSettings={setAppSettings}
               onUploadBgImage={handleUploadBgImage}
               onResetBgImage={handleResetBgImage}
+              onOpenAvatarSettings={() => {
+                setSettingsInitialSection('settings');
+                setSettingsOpen(true);
+              }}
+              onOpenReleaseDetail={(t) => setDetailTrack(t)}
               onPlayTrack={handlePlayTrack}
+              onPlayQueue={handlePlayQueue}
               onPlayPlaylist={handlePlayPlaylist}
               onOpenDownload={openDownloadForTrack}
-              onOpenAiMode={() => openSearchOverlay('ai')}
-              onOpenAiMix={() => openSearchOverlay('mix')}
+              onDeleteTrack={handleDeleteTrack}
+              onRefreshTrending={() => loadTrending(true)}
               onOpenExplore={(mode, q) => openSearchOverlay(mode, q || '')}
               onOpenSettings={() => {
                 setSettingsInitialSection('settings');
@@ -1808,12 +2398,7 @@ export default function App() {
                 };
                 setPlaylists((prev) => [newPl, ...prev]);
               }}
-              onDeleteTrack={async (id) => {
-                await deleteMediaBlob(id);
-                setTracks((prev) => prev.filter((t) => t.id !== id));
-                setQueue((prev) => prev.filter((t) => t.id !== id));
-                refreshStorageStats();
-              }}
+              onDeleteTrack={handleDeleteTrack}
             />
           )}
 
@@ -1834,6 +2419,7 @@ export default function App() {
                 setDownloadTasks((prev) => prev.filter((t) => t.status !== 'completed'))
               }
               onPlayTrack={handlePlayTrack}
+              onPlayQueue={handlePlayQueue}
               onPlayVaultEntry={(entry, mode) => {
                 const fileUrl = `/api/vault/file/${encodeURIComponent(entry.filename)}`;
                 handlePlayTrack(
@@ -1902,11 +2488,19 @@ export default function App() {
         isPlaying={isPlaying}
         currentTime={currentTime}
         duration={duration || currentTrack?.duration || 0}
+        playButtonSkinId={appSettings.playButtonSkinId}
         onTogglePlay={handleTogglePlay}
         onToggleFavorite={handleToggleFavorite}
         onNext={handleNext}
         onPrev={handlePrev}
-        onOpenFull={() => setFullPlayerOpen(true)}
+        onOpenFull={() => {
+          setFullPlayerOpenLyrics(false);
+          setFullPlayerOpen(true);
+        }}
+        onOpenLyrics={() => {
+          setFullPlayerOpenLyrics(true);
+          setFullPlayerOpen(true);
+        }}
         onOpenEq={() => setEqOpen(true)}
       />
 
@@ -2010,6 +2604,7 @@ export default function App() {
 
       <FullPlayerModal
         open={fullPlayerOpen}
+        initialShowLyrics={fullPlayerOpenLyrics}
         track={currentTrack}
         playerMode={playerMode}
         onChangeMode={setPlayerMode}
@@ -2019,9 +2614,13 @@ export default function App() {
         shuffle={shuffle}
         repeat={repeat}
         queue={queue}
+        playButtonSkinId={appSettings.playButtonSkinId}
         videoElementRef={videoRef}
         ytContainerRef={ytContainerRef}
-        onClose={() => setFullPlayerOpen(false)}
+        onClose={() => {
+          setFullPlayerOpen(false);
+          setFullPlayerOpenLyrics(false);
+        }}
         onTogglePlay={handleTogglePlay}
         onSeek={handleSeek}
         onNext={handleNext}
@@ -2034,6 +2633,7 @@ export default function App() {
         onOpenEq={() => setEqOpen(true)}
         onOpenDownload={openDownloadForTrack}
         onOpenEditMetadata={(track) => setEditingTrack(track)}
+        onDeleteTrack={handleDeleteTrack}
         onPlayFromQueue={(qTrack) => handlePlayTrack(qTrack, playerMode)}
         onRemoveFromQueue={(id) => setQueue((prev) => prev.filter((q) => q.id !== id))}
       />
@@ -2057,13 +2657,45 @@ export default function App() {
         onSave={handleSaveMetadata}
       />
 
+      <ReleaseDetailModal
+        open={Boolean(detailTrack)}
+        track={detailTrack}
+        relatedTracks={[...trendingTracks, ...tracks].filter((t) => t.id !== detailTrack?.id)}
+        currentTrackId={currentTrack?.id}
+        isPlaying={isPlaying}
+        shuffle={shuffle}
+        playButtonSkinId={appSettings.playButtonSkinId}
+        onClose={() => setDetailTrack(null)}
+        onPlayTrack={handlePlayTrack}
+        onPlayQueue={handlePlayQueue}
+        onToggleFavorite={handleToggleFavorite}
+        onToggleShuffle={() => setShuffle((v) => !v)}
+        onOpenDownload={openDownloadForTrack}
+        onDeleteTrack={handleDeleteTrack}
+        onSelectRelated={(rel) => setDetailTrack(rel)}
+        onShare={(t) => {
+          const shareText = `${t.title} — ${t.artist}`;
+          if (navigator.share) {
+            navigator.share({ title: t.title, text: shareText }).catch(() => {});
+          } else if (navigator.clipboard) {
+            navigator.clipboard.writeText(shareText).then(() => showToast('Enlace/título copiado')).catch(() => {});
+          }
+        }}
+      />
+
       <SettingsAndArchModal
         open={settingsOpen}
         initialSection={settingsInitialSection}
         settings={appSettings}
+        customAvatarImageUrl={customAvatarImageUrl}
+        customBgImageUrl={customBgImageUrl}
         mediaPermission={mediaPermission}
         onRequestMediaPermissions={handleRequestMediaPermissions}
         onChangeSettings={setAppSettings}
+        onUploadAvatarImage={handleUploadAvatarImage}
+        onResetAvatarImage={handleResetAvatarImage}
+        onUploadBgImage={handleUploadBgImage}
+        onResetBgImage={handleResetBgImage}
         onTestAudioDucking={handleTestAudioDucking}
         onClose={() => setSettingsOpen(false)}
       />

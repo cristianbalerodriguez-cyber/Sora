@@ -108,6 +108,7 @@ interface SonoraNativePlugin {
   hideMediaNotification?: () => Promise<void>;
   requestBatteryExemption?: () => Promise<void>;
   requestAudioPermission?: () => Promise<{ granted?: boolean }>;
+  requestAllPermissions?: () => Promise<{ granted?: boolean; missing?: string[] }>;
   addListener?: (
     eventName: 'mediaAction' | 'playbackTick' | 'downloadProgress',
     callback: (event: unknown) => void
@@ -251,6 +252,17 @@ export async function checkMediaDownloadPermissions(): Promise<PermissionState> 
 
 export async function requestMediaDownloadPermissions(): Promise<PermissionState> {
   let finalState: PermissionState = 'granted';
+
+  const native = getSonoraNative();
+  if (isNativeAndroid() && native?.requestAllPermissions) {
+    try {
+      const nativeRes = await native.requestAllPermissions();
+      if (nativeRes?.granted === false) finalState = 'denied';
+      else if (nativeRes?.granted === true) finalState = 'granted';
+    } catch {
+      // continue to Filesystem fallback
+    }
+  }
 
   const cap = getCapacitor();
   if (cap?.Plugins?.Filesystem?.requestPermissions) {

@@ -154,6 +154,8 @@ export interface SearchHistoryEntry {
 
 export type HomeBgType = 'preset' | 'color' | 'image';
 
+export type AvatarType = 'skin' | 'image';
+
 export interface AppSettings {
   accentColor: string;
   audioFocusDucking: boolean;
@@ -164,6 +166,11 @@ export interface AppSettings {
   homeBgColor: string;
   homeBgDim: number; // 0 to 85
   homeBgBlur: number; // 0 to 20
+  avatarType: AvatarType;
+  avatarSkinId: string;
+  avatarLetter: string;
+  profileName: string;
+  playButtonSkinId: string;
 }
 
 export interface NotificationItem {

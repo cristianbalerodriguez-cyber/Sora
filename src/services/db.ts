@@ -12,6 +12,39 @@ const LS_EQ_KEY = 'sonora_eq_v1';
 const LS_SETTINGS_KEY = 'sonora_settings_v1';
 const LS_DOWNLOADS_KEY = 'sonora_downloads_v1';
 const LS_SEARCH_HISTORY_KEY = 'sonora_search_history_v1';
+const LS_DISMISSED_IDS_KEY = 'sonora_dismissed_tracks_v1';
+const LS_AVATAR_DATAURL_KEY = 'sonora_avatar_dataurl_v1';
+const LS_BG_DATAURL_KEY = 'sonora_bg_dataurl_v1';
+
+const LEGACY_DEMO_TRACK_IDS = new Set([
+  'midnight-vinyl',
+  'coastal-echo',
+  'urban-tempo',
+  'solar-synth',
+  'live-session',
+  'cinema-stage',
+  'nordic-pulse',
+  'velvet-horizon',
+]);
+
+const LEGACY_DEMO_PLAYLIST_IDS = new Set([
+  'pl-focus',
+  'pl-videos',
+  'pl-offline',
+  'pl-pulse',
+]);
+
+const PREVIEW_URL_RE = /audio-ssl\.itunes\.apple\.com|cdns-preview|dzcdn\.net\/stream|\/api\/media\/audio\//i;
+
+export function isLegacyOrShortTrack(t: MediaItem): boolean {
+  if (!t || !t.id) return true;
+  if (LEGACY_DEMO_TRACK_IDS.has(t.id)) return true;
+  if (t.isFullTrack === false) return true;
+  if (t.duration > 0 && t.duration <= 35 && !t.isLocalImport) return true;
+  const combinedUrl = `${t.audioUrl || ''} ${t.videoUrl || ''} ${t.sourceUrl || ''}`;
+  if (PREVIEW_URL_RE.test(combinedUrl)) return true;
+  return false;
+}
 
 function openDb(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
@@ -95,8 +128,12 @@ export function loadTracks(): MediaItem[] {
     const raw = localStorage.getItem(LS_TRACKS_KEY);
     if (!raw) return INITIAL_CATALOG;
     const parsed = JSON.parse(raw) as MediaItem[];
-    if (!Array.isArray(parsed) || parsed.length === 0) return INITIAL_CATALOG;
-    return parsed;
+    if (!Array.isArray(parsed)) return INITIAL_CATALOG;
+    const cleaned = parsed.filter((t) => !isLegacyOrShortTrack(t));
+    if (cleaned.length !== parsed.length) {
+      saveTracks(cleaned);
+    }
+    return cleaned;
   } catch {
     return INITIAL_CATALOG;
   }
@@ -121,7 +158,12 @@ export function loadPlaylists(): Playlist[] {
     const raw = localStorage.getItem(LS_PLAYLISTS_KEY);
     if (!raw) return INITIAL_PLAYLISTS;
     const parsed = JSON.parse(raw) as Playlist[];
-    return Array.isArray(parsed) && parsed.length > 0 ? parsed : INITIAL_PLAYLISTS;
+    if (!Array.isArray(parsed)) return INITIAL_PLAYLISTS;
+    const cleaned = parsed.filter((p) => p && p.id && !LEGACY_DEMO_PLAYLIST_IDS.has(p.id));
+    if (cleaned.length !== parsed.length) {
+      savePlaylists(cleaned);
+    }
+    return cleaned;
   } catch {
     return INITIAL_PLAYLISTS;
   }
@@ -164,6 +206,11 @@ export function loadAppSettings(): AppSettings {
     homeBgColor: '#121212',
     homeBgDim: 55,
     homeBgBlur: 0,
+    avatarType: 'skin',
+    avatarSkinId: 'ocean-blue',
+    avatarLetter: 'R',
+    profileName: '',
+    playButtonSkinId: 'spotify-green',
   };
   try {
     const raw = localStorage.getItem(LS_SETTINGS_KEY);
@@ -221,6 +268,25 @@ export function saveSearchHistory(entries: SearchHistoryEntry[]): void {
   }
 }
 
+export function loadDismissedTrackIds(): string[] {
+  try {
+    const raw = localStorage.getItem(LS_DISMISSED_IDS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as string[];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveDismissedTrackIds(ids: string[]): void {
+  try {
+    localStorage.setItem(LS_DISMISSED_IDS_KEY, JSON.stringify(ids.slice(-200)));
+  } catch {
+    // Ignore
+  }
+}
+
 export async function saveKvBlob(key: string, blob: Blob): Promise<void> {
   const db = await openDb();
   return new Promise((resolve, reject) => {
@@ -256,6 +322,58 @@ export async function deleteKvBlob(key: string): Promise<void> {
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });
+  } catch {
+    // Ignore
+  }
+}
+
+export function loadAvatarDataUrl(): string | null {
+  try {
+    const val = localStorage.getItem(LS_AVATAR_DATAURL_KEY);
+    return val && val.startsWith('data:image/') ? val : null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveAvatarDataUrl(dataUrl: string): boolean {
+  try {
+    localStorage.setItem(LS_AVATAR_DATAURL_KEY, dataUrl);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function deleteAvatarDataUrl(): void {
+  try {
+    localStorage.removeItem(LS_AVATAR_DATAURL_KEY);
+  } catch {
+    // Ignore
+  }
+}
+
+export function loadBgDataUrl(): string | null {
+  try {
+    const val = localStorage.getItem(LS_BG_DATAURL_KEY);
+    return val && val.startsWith('data:image/') ? val : null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveBgDataUrl(dataUrl: string): boolean {
+  try {
+    localStorage.setItem(LS_BG_DATAURL_KEY, dataUrl);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function deleteBgDataUrl(): void {
+  try {
+    localStorage.removeItem(LS_BG_DATAURL_KEY);
   } catch {
     // Ignore
   }

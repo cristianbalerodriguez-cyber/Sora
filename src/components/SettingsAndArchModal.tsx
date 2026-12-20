@@ -886,7 +886,7 @@ export const SettingsAndArchModal: React.FC<SettingsAndArchModalProps> = ({
                   <ol className="text-xs text-zinc-300 space-y-1.5 list-decimal list-inside leading-relaxed">
                     <li>Conecta tu cuenta gratuita de <strong>GitHub</strong> desde el botón de sincronización y sube el proyecto a un repositorio.</li>
                     <li>En tu repositorio de GitHub, ve a la pestaña <strong>Actions → Build Sonora Android APK → Run workflow</strong>.</li>
-                    <li>En ~3 minutos descarga el archivo compilado <strong>sonora-android-apk</strong> (<span className="font-mono text-zinc-200">app-debug.apk</span>) e instálalo directamente en tu teléfono Android.</li>
+                    <li>En ~3 minutos encontrarás el archivo compilado <strong>Sonora.apk</strong> (<strong>Release firmada v1.1.5</strong>) en la pestaña <strong>Releases</strong> con enlace público para que cualquiera lo descargue e instale en Android.</li>
                   </ol>
                   <div className="p-2.5 rounded-lg bg-amber-500/10 border border-amber-500/30 text-xs text-amber-200 leading-relaxed">
                     <strong>¿No te aparece en Actions?</strong> A veces GitHub omite la carpeta oculta <span className="font-mono">.github</span> al sincronizar. Descarga el archivo abajo, entra a tu repositorio en GitHub → <strong>Add file → Create new file</strong>, pon como nombre exactamente <span className="font-mono select-all">.github/workflows/build-android-apk.yml</span>, pega el contenido y pulsa <strong>Commit changes</strong>.

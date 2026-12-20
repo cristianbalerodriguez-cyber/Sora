@@ -126,7 +126,7 @@ jobs:
               ('largeHeap', 'android:largeHeap="true"'),
               ('resizeableActivity', 'android:resizeableActivity="true"'),
               ('supportsRtl', 'android:supportsRtl="true"'),
-              ('allowBackup', 'android:allowBackup="true"'),
+              ('allowBackup', 'android:allowBackup="false"'),
               ('enableOnBackInvokedCallback', 'android:enableOnBackInvokedCallback="false"'),
           ]
           for key, attr in app_attrs:
@@ -2196,6 +2196,8 @@ jobs:
                       String html = sb.toString();
                       String rawJson = extractJsonObjectAfterMarker(html, "ytInitialPlayerResponse =");
                       if (rawJson == null) rawJson = extractJsonObjectAfterMarker(html, "var ytInitialPlayerResponse =");
+                      if (rawJson == null) rawJson = extractJsonObjectAfterMarker(html, "ytInitialPlayerResponse=");
+                      if (rawJson == null) rawJson = extractJsonObjectAfterMarker(html, "window[\\"ytInitialPlayerResponse\\"] =");
                       if (rawJson == null) return null;
                       return parseStreamingData(new JSONObject(rawJson), ua);
                   } finally {
@@ -2216,7 +2218,17 @@ jobs:
                   mainHandler.post(() -> {
                       try {
                           android.webkit.WebView wv = new android.webkit.WebView(getContext());
+                          wv.setAlpha(0.0f);
+                          wv.setClickable(false);
+                          wv.setFocusable(false);
                           wvHolder.set(wv);
+                          try {
+                              android.view.ViewGroup root = getActivity().getWindow().getDecorView().findViewById(android.R.id.content);
+                              if (root != null) {
+                                  android.view.ViewGroup.LayoutParams lp = new android.view.ViewGroup.LayoutParams(1, 1);
+                                  root.addView(wv, lp);
+                              }
+                          } catch (Exception ignored) {}
                           android.webkit.WebSettings s = wv.getSettings();
                           s.setJavaScriptEnabled(true);
                           s.setDomStorageEnabled(true);
@@ -2277,6 +2289,10 @@ jobs:
                           try {
                               wv.stopLoading();
                               wv.loadUrl("about:blank");
+                              android.view.ViewParent parent = wv.getParent();
+                              if (parent instanceof android.view.ViewGroup) {
+                                  ((android.view.ViewGroup) parent).removeView(wv);
+                              }
                               wv.destroy();
                           } catch (Exception ignored) {}
                       }
@@ -2798,7 +2814,7 @@ jobs:
               with open(vars_path, "w", encoding="utf-8") as f:
                   f.write(vg)
 
-          # 7. Patch android/app/build.gradle (v1.1.5 + androidx.media + universal ABI + v1/v2 signing + multiDex)
+          # 7. Patch android/app/build.gradle (v1.1.5 + androidx.media + universal ABI + Release v1/v2/v3 signing + multiDex)
           app_gradle = "android/app/build.gradle"
           if os.path.exists(app_gradle):
               with open(app_gradle, "r", encoding="utf-8") as f:
@@ -2817,11 +2833,42 @@ jobs:
                       "defaultConfig {\n        multiDexEnabled true",
                       1
                   )
-              if "enableV1Signing" not in ag and "android {" in ag:
-                  ag = ag.replace(
-                      "android {",
-                      "android {\n    signingConfigs {\n        debug {\n            enableV1Signing true\n            enableV2Signing true\n        }\n    }\n    splits {\n        abi {\n            enable false\n        }\n    }",
-                      1
+              if "signingConfigs {" not in ag and "android {" in ag:
+                  signing_block = (
+                      "android {\n"
+                      "    signingConfigs {\n"
+                      "        release {\n"
+                      "            if (System.getenv('SONORA_KEYSTORE_PATH') != null) {\n"
+                      "                storeFile file(System.getenv('SONORA_KEYSTORE_PATH'))\n"
+                      "                storePassword System.getenv('SONORA_KEYSTORE_PASS')\n"
+                      "                keyAlias System.getenv('SONORA_KEY_ALIAS')\n"
+                      "                keyPassword System.getenv('SONORA_KEY_PASS')\n"
+                      "                enableV1Signing true\n"
+                      "                enableV2Signing true\n"
+                      "                enableV3Signing true\n"
+                      "            }\n"
+                      "        }\n"
+                      "    }\n"
+                      "    splits {\n"
+                      "        abi {\n"
+                      "            enable false\n"
+                      "        }\n"
+                      "    }"
+                  )
+                  ag = ag.replace("android {", signing_block, 1)
+              if "signingConfig signingConfigs.release" not in ag:
+                  def patch_release(m):
+                      blk = m.group(0)
+                      if "debuggable" not in blk:
+                          blk = blk + "\n            debuggable false"
+                      if "shrinkResources" not in blk:
+                          blk = blk + "\n            shrinkResources false"
+                      return blk + "\n            signingConfig signingConfigs.release"
+                  ag = re.sub(
+                      r"buildTypes\s*\{\s*release\s*\{",
+                      patch_release,
+                      ag,
+                      count=1
                   )
               with open(app_gradle, "w", encoding="utf-8") as f:
                   f.write(ag)
@@ -2836,15 +2883,64 @@ jobs:
             fi
           done
 
-      - name: Build Universal Debug APK (Android 6–15, all CPUs)
+      - name: Prepare Release Keystore (production signature, zero debug flag)
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          KS_PATH="$PWD/sonora-release.jks"
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$KS_PATH"
+            KS_PASS="$KEYSTORE_PASSWORD"
+            ALIAS="$KEY_ALIAS"
+            K_PASS="${KEY_PASSWORD:-$KEYSTORE_PASSWORD}"
+            echo "Using repository release keystore."
+          else
+            KS_PASS="sonora_release_v115_key"
+            ALIAS="sonora_release"
+            K_PASS="$KS_PASS"
+            rm -f "$KS_PATH"
+            keytool -genkeypair -v \
+              -keystore "$KS_PATH" \
+              -storetype JKS \
+              -alias "$ALIAS" \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -storepass "$KS_PASS" \
+              -keypass "$K_PASS" \
+              -dname "CN=Sonora Multimedia, OU=Sonora, O=Sonora, L=CDMX, S=CDMX, C=MX"
+            echo "Generated clean RSA-2048 release keystore."
+          fi
+          echo "SONORA_KEYSTORE_PATH=$KS_PATH" >> "$GITHUB_ENV"
+          echo "SONORA_KEYSTORE_PASS=$KS_PASS" >> "$GITHUB_ENV"
+          echo "SONORA_KEY_ALIAS=$ALIAS" >> "$GITHUB_ENV"
+          echo "SONORA_KEY_PASS=$K_PASS" >> "$GITHUB_ENV"
+
+      - name: Build Signed Universal Release APK (Android 6–15, all CPUs)
         run: |
           cd android
           chmod +x gradlew
-          ./gradlew assembleDebug
+          ./gradlew assembleRelease
 
-      - name: Prepare public Sonora.apk file
+      - name: Verify APK signature & alignment
         run: |
-          cp android/app/build/outputs/apk/debug/app-debug.apk Sonora.apk
+          RAW_APK="android/app/build/outputs/apk/release/app-release.apk"
+          if [ ! -f "$RAW_APK" ]; then
+            echo "Release APK not found at $RAW_APK"
+            exit 1
+          fi
+          cp "$RAW_APK" Sonora.apk
+          BUILD_TOOLS_DIR=$(ls -d "${ANDROID_HOME:-$ANDROID_SDK_ROOT}"/build-tools/* 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$BUILD_TOOLS_DIR" ] && [ -x "$BUILD_TOOLS_DIR/apksigner" ]; then
+            "$BUILD_TOOLS_DIR/apksigner" verify --verbose Sonora.apk
+          fi
+          if [ -n "$BUILD_TOOLS_DIR" ] && [ -x "$BUILD_TOOLS_DIR/zipalign" ]; then
+            "$BUILD_TOOLS_DIR/zipalign" -c -v 4 Sonora.apk | tail -n 5
+          fi
+          rm -f "$PWD/sonora-release.jks"
           ls -lh Sonora.apk
 
       - name: Upload Sonora APK artifact
@@ -2857,15 +2953,24 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v1.1.5
-          name: Sonora APK v1.1.5 (Instalable para todos)
+          name: Sonora APK v1.1.5 (Release firmada e instalable para todos)
           draft: false
           prerelease: false
           make_latest: "true"
           body: |
             ## Sonora v1.1.5 — Descarga e instala en tu teléfono Android
-            1. Toca **`Sonora.apk`** abajo para descargarla (enlace directo: https://github.com/${{ github.repository }}/releases/latest/download/Sonora.apk).
-            2. Ábrela y acepta **"Instalar aplicaciones desconocidas"** si tu teléfono lo solicita.
-            3. **Novedades v1.1.5:** extractor nativo de YouTube estilo SnapTube dentro del teléfono (Innertube con sesión de visitante + lectura directa + motor WebView oculto), búsquedas precisas y Top 20 real de cada artista sin canciones indias, letras en pantalla completa personalizables (8 colores, 6 animaciones de salida y 3 tamaños), y optimización de fluidez y memoria para Android 6 a 15.
+            1. Toca **`Sonora.apk`** abajo para descargarla (enlace directo público: https://github.com/${{ github.repository }}/releases/latest/download/Sonora.apk).
+            2. Ábrela y acepta **"Instalar aplicaciones desconocidas"** si Android te lo solicita (es normal en apps fuera de Play Store).
+            3. **Versión Release firmada (v1/v2/v3, sin modo depuración)** compatible con Android 6 a 15.
+
+            ### Todo lo incluido en esta versión v1.1.5:
+            - **Extractor nativo de YouTube estilo SnapTube** dentro del teléfono (Innertube con sesión de visitante + lectura directa + motor WebView oculto).
+            - **Descargas limpias** (sin el icono extra de descargas) y con validación exacta para no bajar canciones equivocadas.
+            - **Búsquedas precisas y Top 20 real de cada artista** (sin canciones indias ni mezclas ajenas).
+            - **Letras en pantalla completa personalizables:** 8 temas de color, 6 animaciones de salida y 3 tamaños de letra.
+            - **Skins para la barra que sigue el tono de la música** y **skins para el botón de reproducción** (incluidas las especiales con animación).
+            - **Personalización completa** (foto/nombre de perfil, fondo de pantalla, color de acento, ecualizador de 10 bandas y reproducción en segundo plano).
+            - **Optimización de fluidez y memoria** para que no se trabe en ningún Android.
           files: Sonora.apk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

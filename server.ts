@@ -2121,8 +2121,8 @@ async function startServer() {
         maskableIconUrl: `${origin}/pwa-maskable-512x512.png`,
         monochromeIconUrl: `${origin}/pwa-192x192.png`,
         splashScreenFadeOutDuration: 300,
-        appVersionName: '1.0.0',
-        appVersionCode: 1,
+        appVersionName: '1.1.5',
+        appVersionCode: 115,
         webManifestUrl: `${origin}/manifest.webmanifest`,
       },
       capacitorConfig: {

@@ -232,7 +232,42 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
   const [lyricsError, setLyricsError] = useState(false);
   const [lyricsNonce, setLyricsNonce] = useState(0);
   const [dragTime, setDragTime] = useState<number | null>(null);
+  const isSeekingRef = useRef(false);
+  const dragValueRef = useRef<number | null>(null);
   const activeLineRef = useRef<HTMLButtonElement | null>(null);
+
+  const startSeekDrag = (val: number) => {
+    isSeekingRef.current = true;
+    dragValueRef.current = val;
+    setDragTime(val);
+  };
+  const moveSeekDrag = (val: number) => {
+    if (!isSeekingRef.current) {
+      isSeekingRef.current = true;
+    }
+    dragValueRef.current = val;
+    setDragTime(val);
+  };
+  const commitSeekDrag = (fallbackVal?: number) => {
+    const val = dragValueRef.current ?? fallbackVal;
+    const wasSeeking = isSeekingRef.current || dragValueRef.current !== null;
+    isSeekingRef.current = false;
+    dragValueRef.current = null;
+    setDragTime(null);
+    if (wasSeeking && typeof val === 'number' && Number.isFinite(val)) {
+      onSeek(val);
+    }
+  };
+  const cancelSeekDrag = () => {
+    if (!isSeekingRef.current && dragValueRef.current === null) return;
+    const val = dragValueRef.current;
+    isSeekingRef.current = false;
+    dragValueRef.current = null;
+    setDragTime(null);
+    if (typeof val === 'number' && Number.isFinite(val)) {
+      onSeek(val);
+    }
+  };
 
   const updateLyricsPrefs = (patch: Partial<LyricsPrefs>) => {
     setLyricsPrefs((prev) => {
@@ -691,20 +726,20 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
                       <input
                         type="range"
                         min={0}
-                        max={duration || 100}
-                        step={0.5}
-                        value={dragTime ?? currentTime}
+                        max={duration > 0 ? duration : 1}
+                        step={0.1}
+                        value={Math.min(dragTime !== null ? dragTime : currentTime, duration > 0 ? duration : 1)}
                         aria-label="Adelantar o atrasar canción"
-                        onChange={(e) => setDragTime(Number(e.target.value))}
-                        onMouseUp={(e) => {
-                          onSeek(Number((e.target as HTMLInputElement).value));
-                          setDragTime(null);
-                        }}
-                        onTouchEnd={(e) => {
-                          onSeek(Number((e.target as HTMLInputElement).value));
-                          setDragTime(null);
-                        }}
-                        className="sonora-range flex-1"
+                        onPointerDown={(e) => startSeekDrag(Number((e.target as HTMLInputElement).value))}
+                        onTouchStart={(e) => startSeekDrag(Number((e.target as HTMLInputElement).value))}
+                        onChange={(e) => moveSeekDrag(Number(e.target.value))}
+                        onPointerUp={(e) => commitSeekDrag(Number((e.target as HTMLInputElement).value))}
+                        onTouchEnd={(e) => commitSeekDrag(Number((e.target as HTMLInputElement).value))}
+                        onMouseUp={(e) => commitSeekDrag(Number((e.target as HTMLInputElement).value))}
+                        onPointerCancel={cancelSeekDrag}
+                        onTouchCancel={cancelSeekDrag}
+                        onKeyUp={(e) => commitSeekDrag(Number((e.target as HTMLInputElement).value))}
+                        className="sonora-range flex-1 touch-none"
                         style={{
                           accentColor: activeTheme.activeColor,
                           background: `linear-gradient(to right, ${activeTheme.activeColor} ${currentPct}%, rgba(255,255,255,0.22) ${currentPct}%)`,
@@ -914,36 +949,17 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
               max={duration > 0 ? duration : 1}
               step={0.1}
               value={Math.min(dragTime !== null ? dragTime : currentTime, duration > 0 ? duration : 1)}
-              onPointerDown={() => setDragTime(currentTime)}
-              onTouchStart={() => setDragTime(currentTime)}
-              onChange={(e) => {
-                setDragTime(Number(e.target.value));
-              }}
-              onPointerUp={(e) => {
-                if (dragTime === null) return;
-                const val = Number((e.target as HTMLInputElement).value);
-                setDragTime(null);
-                onSeek(val);
-              }}
-              onTouchEnd={(e) => {
-                if (dragTime === null) return;
-                const val = Number((e.target as HTMLInputElement).value);
-                setDragTime(null);
-                onSeek(val);
-              }}
-              onMouseUp={(e) => {
-                if (dragTime === null) return;
-                const val = Number((e.target as HTMLInputElement).value);
-                setDragTime(null);
-                onSeek(val);
-              }}
-              onKeyUp={(e) => {
-                const val = Number((e.target as HTMLInputElement).value);
-                setDragTime(null);
-                onSeek(val);
-              }}
+              onPointerDown={(e) => startSeekDrag(Number((e.target as HTMLInputElement).value))}
+              onTouchStart={(e) => startSeekDrag(Number((e.target as HTMLInputElement).value))}
+              onChange={(e) => moveSeekDrag(Number(e.target.value))}
+              onPointerUp={(e) => commitSeekDrag(Number((e.target as HTMLInputElement).value))}
+              onTouchEnd={(e) => commitSeekDrag(Number((e.target as HTMLInputElement).value))}
+              onMouseUp={(e) => commitSeekDrag(Number((e.target as HTMLInputElement).value))}
+              onPointerCancel={cancelSeekDrag}
+              onTouchCancel={cancelSeekDrag}
+              onKeyUp={(e) => commitSeekDrag(Number((e.target as HTMLInputElement).value))}
               aria-label="Progreso de reproducción"
-              className="sonora-range w-full"
+              className="sonora-range w-full touch-none"
             />
             <div className="flex items-center justify-between text-xs font-mono tabular-nums text-zinc-300">
               <span>{formatTime(dragTime !== null ? dragTime : currentTime)}</span>

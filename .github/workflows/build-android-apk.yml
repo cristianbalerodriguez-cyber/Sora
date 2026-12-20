@@ -229,15 +229,24 @@ jobs:
               public static final List<QueueItem> queue = new ArrayList<>();
               public static int queueIndex = -1;
 
+              public static volatile boolean appInForeground = true;
+
               private MediaPlayer mediaPlayer;
               private int playGeneration = 0;
               private boolean playerPrepared = false;
               private boolean nativeAudioActive = false;
               private boolean isForeground = false;
               private long pendingSeekMs = 0L;
+              private long seekGuardUntilMs = 0L;
+              private long seekTargetMs = 0L;
+              private boolean pausedByFocusLoss = false;
+              private boolean isDucked = false;
 
               private AudioManager audioManager;
               private AudioFocusRequest focusRequest;
+              private AudioManager.OnAudioFocusChangeListener audioFocusListener;
+              private android.content.BroadcastReceiver becomingNoisyReceiver;
+              private boolean noisyReceiverRegistered = false;
               private MediaSessionCompat mediaSession;
               private PowerManager.WakeLock wakeLock;
               private WifiManager.WifiLock wifiLock;
@@ -262,19 +271,26 @@ jobs:
                   public void run() {
                       if (nativeAudioActive && mediaPlayer != null && playerPrepared) {
                           try {
-                              int pos = mediaPlayer.getCurrentPosition();
+                              long now = System.currentTimeMillis();
+                              if (now < seekGuardUntilMs) {
+                                  curPositionMs = seekTargetMs;
+                              } else {
+                                  int pos = mediaPlayer.getCurrentPosition();
+                                  curPositionMs = Math.max(0L, pos);
+                              }
                               int dur = mediaPlayer.getDuration();
-                              curPositionMs = Math.max(0L, pos);
                               if (dur > 0) curDurationMs = dur;
                               curPlaying = mediaPlayer.isPlaying();
-                              updatePlaybackState();
-                              SonoraNativePlugin.emitPlaybackTick(curTrackId, curPositionMs, curDurationMs, curPlaying, curFavorite, false, null);
+                              if (appInForeground) {
+                                  updatePlaybackState();
+                                  SonoraNativePlugin.emitPlaybackTick(curTrackId, curPositionMs, curDurationMs, curPlaying, curFavorite, false, null);
+                              }
                           } catch (Exception ignored) {
                           }
                       }
                       if (curPlaying) {
                           manageLocks(true);
-                          tickHandler.postDelayed(this, 500L);
+                          tickHandler.postDelayed(this, appInForeground ? 500L : 1500L);
                       }
                   }
               };
@@ -285,6 +301,47 @@ jobs:
                   try {
                       createNotificationChannel();
                       audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+
+                      audioFocusListener = focusChange -> {
+                          if (focusChange == AudioManager.AUDIOFOCUS_LOSS || focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+                              // Another app started playing audio/video or a call began: pause and stay paused until user resumes!
+                              pausedByFocusLoss = true;
+                              isDucked = false;
+                              handlePauseInternal(false);
+                          } else if (focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK) {
+                              isDucked = true;
+                              if (mediaPlayer != null && playerPrepared) {
+                                  try { mediaPlayer.setVolume(0.2f, 0.2f); } catch (Exception ignored) {}
+                              }
+                          } else if (focusChange == AudioManager.AUDIOFOCUS_GAIN) {
+                              // Only restore volume if we were briefly ducked; NEVER auto-resume after focus loss!
+                              if (isDucked && !pausedByFocusLoss && mediaPlayer != null && playerPrepared) {
+                                  try { mediaPlayer.setVolume(1.0f, 1.0f); } catch (Exception ignored) {}
+                              }
+                              isDucked = false;
+                          }
+                      };
+
+                      becomingNoisyReceiver = new android.content.BroadcastReceiver() {
+                          @Override
+                          public void onReceive(Context context, Intent intent) {
+                              if (intent != null && AudioManager.ACTION_AUDIO_BECOMING_NOISY.equals(intent.getAction())) {
+                                  if (curPlaying) {
+                                      pausedByFocusLoss = true;
+                                      handlePauseInternal(true);
+                                  }
+                              }
+                          }
+                      };
+                      try {
+                          android.content.IntentFilter nf = new android.content.IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY);
+                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                              registerReceiver(becomingNoisyReceiver, nf, Context.RECEIVER_NOT_EXPORTED);
+                          } else {
+                              registerReceiver(becomingNoisyReceiver, nf);
+                          }
+                          noisyReceiverRegistered = true;
+                      } catch (Throwable ignored) {}
 
                       mediaSession = new MediaSessionCompat(this, "SonoraMediaSession");
                       mediaSession.setFlags(
@@ -514,6 +571,21 @@ jobs:
                           mp.setDataSource(getApplicationContext(), Uri.parse(urlStr), headers);
                       }
 
+                      mp.setOnSeekCompleteListener(seekMp -> {
+                          if (gen != playGeneration || mediaPlayer != seekMp) {
+                              return;
+                          }
+                          try {
+                              long actual = Math.max(0L, seekMp.getCurrentPosition());
+                              seekGuardUntilMs = 0L;
+                              curPositionMs = actual;
+                              updatePlaybackState();
+                              SonoraNativePlugin.emitPlaybackTick(targetTrackId, curPositionMs, curDurationMs, curPlaying, curFavorite, false, null);
+                          } catch (Exception ignored) {
+                              seekGuardUntilMs = 0L;
+                          }
+                      });
+
                       mp.setOnPreparedListener(preparedMp -> {
                           if (gen != playGeneration || mediaPlayer != preparedMp) {
                               return;
@@ -522,7 +594,16 @@ jobs:
                           int dur = preparedMp.getDuration();
                           if (dur > 0) curDurationMs = dur;
                           if (pendingSeekMs > 0 && (dur <= 0 || pendingSeekMs < dur)) {
-                              try { preparedMp.seekTo((int) pendingSeekMs); } catch (Exception ignored) {}
+                              try {
+                                  seekTargetMs = pendingSeekMs;
+                                  seekGuardUntilMs = System.currentTimeMillis() + 1400L;
+                                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                      preparedMp.seekTo(pendingSeekMs, MediaPlayer.SEEK_CLOSEST);
+                                  } else {
+                                      preparedMp.seekTo((int) pendingSeekMs);
+                                  }
+                                  curPositionMs = pendingSeekMs;
+                              } catch (Exception ignored) {}
                               pendingSeekMs = 0L;
                           }
                           try { preparedMp.setVolume(1.0f, 1.0f); } catch (Exception ignored) {}
@@ -534,6 +615,8 @@ jobs:
                           }
                           preparedMp.start();
                           curPlaying = true;
+                          pausedByFocusLoss = false;
+                          isDucked = false;
                           updateMetadata();
                           updatePlaybackState();
                           showOrUpdateNotification();
@@ -604,13 +687,23 @@ jobs:
               }
 
               private void handlePause() {
+                  pausedByFocusLoss = false;
+                  handlePauseInternal(true);
+              }
+
+              private void handlePauseInternal(boolean abandonFocus) {
                   curPlaying = false;
                   stopTicker();
                   if (nativeAudioActive && mediaPlayer != null && playerPrepared) {
                       try {
                           if (mediaPlayer.isPlaying()) mediaPlayer.pause();
-                          curPositionMs = mediaPlayer.getCurrentPosition();
+                          if (System.currentTimeMillis() >= seekGuardUntilMs) {
+                              curPositionMs = Math.max(0L, mediaPlayer.getCurrentPosition());
+                          }
                       } catch (Exception ignored) {}
+                  }
+                  if (abandonFocus) {
+                      abandonAudioFocus();
                   }
                   manageLocks(false);
                   updatePlaybackState();
@@ -623,11 +716,14 @@ jobs:
                   if (nativeAudioActive && mediaPlayer != null && playerPrepared && mediaPlayer.isPlaying() && curPlaying) {
                       return;
                   }
+                  pausedByFocusLoss = false;
+                  isDucked = false;
                   curPlaying = true;
                   manageLocks(true);
                   requestAudioFocus();
                   if (nativeAudioActive && mediaPlayer != null && playerPrepared) {
                       try {
+                          mediaPlayer.setVolume(1.0f, 1.0f);
                           mediaPlayer.start();
                           startTicker();
                       } catch (Exception ignored) {}
@@ -640,20 +736,27 @@ jobs:
 
               private void handleSeek(long posMs) {
                   long safeMax = curDurationMs > 0L ? curDurationMs : Long.MAX_VALUE;
-                  curPositionMs = Math.max(0L, Math.min(posMs, safeMax));
+                  long clamped = Math.max(0L, Math.min(posMs, safeMax));
+                  curPositionMs = clamped;
+                  seekTargetMs = clamped;
+                  seekGuardUntilMs = System.currentTimeMillis() + 1400L;
                   if (nativeAudioActive && mediaPlayer != null && playerPrepared) {
                       try {
-                          mediaPlayer.seekTo((int) curPositionMs);
+                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                              mediaPlayer.seekTo(clamped, MediaPlayer.SEEK_CLOSEST);
+                          } else {
+                              mediaPlayer.seekTo((int) clamped);
+                          }
                           pendingSeekMs = 0L;
                       } catch (Exception ignored) {
-                          pendingSeekMs = curPositionMs;
+                          pendingSeekMs = clamped;
                       }
                   } else {
-                      pendingSeekMs = curPositionMs;
+                      pendingSeekMs = clamped;
                   }
                   updatePlaybackState();
-                  SonoraNativePlugin.emitMediaAction("seek", curPositionMs, curTrackId);
-                  SonoraNativePlugin.emitPlaybackTick(curTrackId, curPositionMs, curDurationMs, curPlaying, curFavorite, false, null);
+                  SonoraNativePlugin.emitMediaAction("seek", clamped, curTrackId);
+                  SonoraNativePlugin.emitPlaybackTick(curTrackId, clamped, curDurationMs, curPlaying, curFavorite, false, null);
               }
 
               private void handleNext() {
@@ -713,6 +816,7 @@ jobs:
                   mediaPlayer = null;
                   if (old != null) {
                       try { old.setOnPreparedListener(null); } catch (Exception ignored) {}
+                      try { old.setOnSeekCompleteListener(null); } catch (Exception ignored) {}
                       try { old.setOnCompletionListener(null); } catch (Exception ignored) {}
                       try { old.setOnErrorListener(null); } catch (Exception ignored) {}
                       try { old.setOnBufferingUpdateListener(null); } catch (Exception ignored) {}
@@ -725,32 +829,31 @@ jobs:
               }
 
               private void requestAudioFocus() {
-                  if (audioManager == null) return;
+                  if (audioManager == null || audioFocusListener == null) return;
                   try {
-                      AudioManager.OnAudioFocusChangeListener listener = focusChange -> {
-                          if (focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK) {
-                              if (mediaPlayer != null && playerPrepared) {
-                                  try { mediaPlayer.setVolume(0.25f, 0.25f); } catch (Exception ignored) {}
-                              }
-                          } else if (focusChange == AudioManager.AUDIOFOCUS_GAIN) {
-                              if (mediaPlayer != null && playerPrepared) {
-                                  try { mediaPlayer.setVolume(1.0f, 1.0f); } catch (Exception ignored) {}
-                              }
-                          } else if (focusChange == AudioManager.AUDIOFOCUS_LOSS || focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
-                              handlePause();
-                          }
-                      };
                       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                           focusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
                               .setAudioAttributes(new AudioAttributes.Builder()
                                   .setUsage(AudioAttributes.USAGE_MEDIA)
                                   .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
                                   .build())
-                              .setOnAudioFocusChangeListener(listener)
+                              .setWillPauseWhenDucked(false)
+                              .setOnAudioFocusChangeListener(audioFocusListener)
                               .build();
                           audioManager.requestAudioFocus(focusRequest);
                       } else {
-                          audioManager.requestAudioFocus(listener, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN);
+                          audioManager.requestAudioFocus(audioFocusListener, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN);
+                      }
+                  } catch (Exception ignored) {}
+              }
+
+              private void abandonAudioFocus() {
+                  if (audioManager == null) return;
+                  try {
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && focusRequest != null) {
+                          audioManager.abandonAudioFocusRequest(focusRequest);
+                      } else if (audioFocusListener != null) {
+                          audioManager.abandonAudioFocus(audioFocusListener);
                       }
                   } catch (Exception ignored) {}
               }
@@ -921,6 +1024,7 @@ jobs:
                   playGeneration++;
                   curPlaying = false;
                   nativeAudioActive = false;
+                  abandonAudioFocus();
                   releaseMediaPlayer();
                   manageLocks(false);
                   try {
@@ -967,6 +1071,11 @@ jobs:
               @Override
               public void onDestroy() {
                   playGeneration++;
+                  abandonAudioFocus();
+                  if (noisyReceiverRegistered && becomingNoisyReceiver != null) {
+                      try { unregisterReceiver(becomingNoisyReceiver); } catch (Throwable ignored) {}
+                      noisyReceiverRegistered = false;
+                  }
                   releaseMediaPlayer();
                   manageLocks(false);
                   if (mediaSession != null) {
@@ -2664,6 +2773,7 @@ jobs:
               @Override
               public void onResume() {
                   super.onResume();
+                  SonoraMediaService.appInForeground = true;
                   try {
                       if (getBridge() != null && getBridge().getWebView() != null) {
                           getBridge().getWebView().resumeTimers();
@@ -2673,13 +2783,8 @@ jobs:
 
               @Override
               public void onPause() {
+                  SonoraMediaService.appInForeground = false;
                   super.onPause();
-                  try {
-                      // Keep WebView JS timers alive so lyrics/playback sync continues cleanly when minimized or screen locks
-                      if (getBridge() != null && getBridge().getWebView() != null) {
-                          getBridge().getWebView().resumeTimers();
-                      }
-                  } catch (Throwable ignored) {}
               }
 
               @Override
@@ -2794,7 +2899,8 @@ jobs:
               public void onTrimMemory(int level) {
                   super.onTrimMemory(level);
                   try {
-                      if (level >= TRIM_MEMORY_MODERATE && getBridge() != null && getBridge().getWebView() != null) {
+                      if ((level >= TRIM_MEMORY_COMPLETE || level == TRIM_MEMORY_RUNNING_CRITICAL)
+                          && getBridge() != null && getBridge().getWebView() != null) {
                           getBridge().getWebView().clearCache(false);
                       }
                   } catch (Throwable ignored) {}
@@ -2970,6 +3076,8 @@ jobs:
             - **Letras en pantalla completa personalizables:** 8 temas de color, 6 animaciones de salida y 3 tamaños de letra.
             - **Skins para la barra que sigue el tono de la música** y **skins para el botón de reproducción** (incluidas las especiales con animación).
             - **Personalización completa** (foto/nombre de perfil, fondo de pantalla, color de acento, ecualizador de 10 bandas y reproducción en segundo plano).
+            - **Barra de progreso precisa:** ya puedes adelantar, atrasar o mover la barra a cualquier minuto sin que se regrese al inicio.
+            - **Cambio fluido entre apps y pausa inteligente:** no se traba al cambiar a otras aplicaciones y se pausa automáticamente cuando otro reproductor o llamada usa el audio (hasta que tú decidas volver a darle play).
             - **Optimización de fluidez y memoria** para que no se trabe en ningún Android.
           files: Sonora.apk
         env:

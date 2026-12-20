@@ -99,9 +99,8 @@ export const MusicReactiveBar: React.FC<MusicReactiveBarProps> = ({
     let stopped = false;
 
     const render = (nowMs: number) => {
-      if (stopped) return;
-      if (document.hidden) {
-        rafId = requestAnimationFrame(render);
+      if (stopped || document.hidden) {
+        rafId = 0;
         return;
       }
       // Throttle compact/preview canvases to ~30fps so budget Android WebViews stay silky smooth
@@ -244,15 +243,36 @@ export const MusicReactiveBar: React.FC<MusicReactiveBarProps> = ({
       }
 
       ctx.restore();
-      if (!reducedMotion) {
+      if (!reducedMotion && !stopped && !document.hidden) {
         rafId = requestAnimationFrame(render);
+      } else {
+        rafId = 0;
       }
     };
 
-    rafId = requestAnimationFrame(render);
+    const startLoop = () => {
+      if (stopped || document.hidden || rafId !== 0) return;
+      rafId = requestAnimationFrame(render);
+    };
+
+    const onVisibility = () => {
+      if (document.hidden) {
+        if (rafId !== 0) {
+          cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+      } else {
+        lastDrawMs = 0;
+        startLoop();
+      }
+    };
+
+    document.addEventListener('visibilitychange', onVisibility);
+    startLoop();
     return () => {
       stopped = true;
-      cancelAnimationFrame(rafId);
+      document.removeEventListener('visibilitychange', onVisibility);
+      if (rafId !== 0) cancelAnimationFrame(rafId);
     };
   }, [skinId, enabled, isPlaying, compact, forceAnimate]);
 

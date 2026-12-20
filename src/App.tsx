@@ -202,6 +202,7 @@ export default function App() {
   const pendingYtSeekRef = useRef<number | null>(null);
   const pendingMediaSeekRef = useRef<number | null>(null);
   const seekingUntilRef = useRef<number>(0);
+  const suppressExternalPauseUntilRef = useRef<number>(0);
   const isPlayingRef = useRef<boolean>(isPlaying);
   isPlayingRef.current = isPlaying;
   const hlsRef = useRef<Hls | null>(null);
@@ -819,7 +820,7 @@ export default function App() {
           ? currentTrack.duration
           : Number.MAX_SAFE_INTEGER;
       const clamped = Math.max(0, Math.min(seconds, safeMax));
-      seekingUntilRef.current = Date.now() + 650;
+      seekingUntilRef.current = Date.now() + 1200;
       setCurrentTime(clamped);
 
       if (isNativeAudioActiveRef.current) {
@@ -1227,6 +1228,7 @@ export default function App() {
 
       // Immediately halt and reset the previous stream so track switching is instant
       try {
+        suppressExternalPauseUntilRef.current = Date.now() + 500;
         activeEl.pause();
         activeEl.currentTime = 0;
         activeEl.volume = 1;
@@ -1281,6 +1283,7 @@ export default function App() {
         });
       }
     } else {
+      suppressExternalPauseUntilRef.current = Date.now() + 400;
       activeEl.pause();
     }
   }, [currentTrack, isYoutubePlayback, activeAudioKind, playerMode, fullPlayerOpen, isPlaying, tryResolveTrackStream]);
@@ -1428,6 +1431,21 @@ export default function App() {
       }
     };
 
+    const onPause = () => {
+      clearStallTimer();
+      // If Android/browser paused audio externally (e.g. another app started playing), stay paused until user resumes
+      if (
+        isPlayingRef.current &&
+        !isNativeAudioActiveRef.current &&
+        !activeEl.ended &&
+        Date.now() >= suppressExternalPauseUntilRef.current &&
+        Date.now() >= seekingUntilRef.current
+      ) {
+        isPlayingRef.current = false;
+        setIsPlaying(false);
+      }
+    };
+
     activeEl.addEventListener('timeupdate', onTimeUpdate);
     activeEl.addEventListener('loadedmetadata', onTimeUpdate);
     activeEl.addEventListener('loadedmetadata', applyPendingSeek);
@@ -1435,7 +1453,7 @@ export default function App() {
     activeEl.addEventListener('playing', onPlaying);
     activeEl.addEventListener('playing', clearStallTimer);
     activeEl.addEventListener('canplay', clearStallTimer);
-    activeEl.addEventListener('pause', clearStallTimer);
+    activeEl.addEventListener('pause', onPause);
     activeEl.addEventListener('stalled', onStallOrWaiting);
     activeEl.addEventListener('waiting', onStallOrWaiting);
     activeEl.addEventListener('error', onError);
@@ -1450,7 +1468,7 @@ export default function App() {
       activeEl.removeEventListener('playing', onPlaying);
       activeEl.removeEventListener('playing', clearStallTimer);
       activeEl.removeEventListener('canplay', clearStallTimer);
-      activeEl.removeEventListener('pause', clearStallTimer);
+      activeEl.removeEventListener('pause', onPause);
       activeEl.removeEventListener('stalled', onStallOrWaiting);
       activeEl.removeEventListener('waiting', onStallOrWaiting);
       activeEl.removeEventListener('error', onError);
@@ -1564,9 +1582,13 @@ export default function App() {
       ) {
         return;
       }
-      if (ev.action === 'play') setIsPlaying(true);
-      else if (ev.action === 'pause') setIsPlaying(false);
-      else if (ev.action === 'next') {
+      if (ev.action === 'play') {
+        isPlayingRef.current = true;
+        setIsPlaying(true);
+      } else if (ev.action === 'pause') {
+        isPlayingRef.current = false;
+        setIsPlaying(false);
+      } else if (ev.action === 'next') {
         if (ev.trackId && ev.trackId !== currentTrackIdRef.current) {
           syncNativeTrackRefs(ev.trackId);
           setCurrentTrackId(ev.trackId);
@@ -1585,9 +1607,11 @@ export default function App() {
           handlePrevRef.current();
         }
       } else if (ev.action === 'seek' && typeof ev.positionMs === 'number') {
-        setCurrentTime(Math.max(0, ev.positionMs / 1000));
+        const nextSec = Math.max(0, ev.positionMs / 1000);
+        seekingUntilRef.current = Date.now() + 900;
+        setCurrentTime(nextSec);
         if (!isNativeAudioActiveRef.current) {
-          handleSeekRef.current(Math.max(0, ev.positionMs / 1000));
+          handleSeekRef.current(nextSec);
         }
       } else if (ev.action === 'favorite' && currentTrackIdRef.current) {
         handleToggleFavoriteRef.current(currentTrackIdRef.current);
@@ -1620,7 +1644,9 @@ export default function App() {
         syncNativeTrackRefs(tick.trackId);
         setCurrentTrackId(tick.trackId);
       }
-      if (Number.isFinite(tick.positionMs)) setCurrentTime(Math.max(0, tick.positionMs / 1000));
+      if (Number.isFinite(tick.positionMs) && Date.now() >= seekingUntilRef.current) {
+        setCurrentTime(Math.max(0, tick.positionMs / 1000));
+      }
       if (Number.isFinite(tick.durationMs) && tick.durationMs > 0) setDuration(tick.durationMs / 1000);
       setIsPlaying(Boolean(tick.isPlaying));
 

@@ -404,8 +404,8 @@ input[type="range"].sonora-range {
   appearance: none;
   background: transparent;
   cursor: pointer;
-  min-height: 30px;
-  touch-action: pan-x;
+  min-height: 32px;
+  touch-action: none;
 }
 
 input[type="range"].sonora-range::-webkit-slider-runnable-track {

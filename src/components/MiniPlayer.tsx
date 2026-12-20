@@ -57,6 +57,29 @@ export const MiniPlayer: React.FC<MiniPlayerProps> = ({
   overlayOpen = false,
 }) => {
   const [dragTime, setDragTime] = React.useState<number | null>(null);
+  const isSeekingRef = React.useRef(false);
+  const dragValueRef = React.useRef<number | null>(null);
+
+  const startSeekDrag = (val: number) => {
+    isSeekingRef.current = true;
+    dragValueRef.current = val;
+    setDragTime(val);
+  };
+  const moveSeekDrag = (val: number) => {
+    isSeekingRef.current = true;
+    dragValueRef.current = val;
+    setDragTime(val);
+  };
+  const commitSeekDrag = (fallbackVal?: number) => {
+    const val = dragValueRef.current ?? fallbackVal;
+    const wasSeeking = isSeekingRef.current || dragValueRef.current !== null;
+    isSeekingRef.current = false;
+    dragValueRef.current = null;
+    setDragTime(null);
+    if (wasSeeking && typeof val === 'number' && Number.isFinite(val)) {
+      onSeek(val);
+    }
+  };
 
   if (!track) return null;
 
@@ -155,36 +178,35 @@ export const MiniPlayer: React.FC<MiniPlayerProps> = ({
               aria-label="Adelantar o atrasar canción"
               onPointerDown={(e) => {
                 e.stopPropagation();
-                setDragTime(currentTime);
+                startSeekDrag(Number((e.target as HTMLInputElement).value));
               }}
               onTouchStart={(e) => {
                 e.stopPropagation();
-                setDragTime(currentTime);
+                startSeekDrag(Number((e.target as HTMLInputElement).value));
               }}
               onChange={(e) => {
                 e.stopPropagation();
-                setDragTime(Number(e.target.value));
+                moveSeekDrag(Number(e.target.value));
               }}
               onPointerUp={(e) => {
                 e.stopPropagation();
-                if (dragTime === null) return;
-                const val = Number((e.target as HTMLInputElement).value);
-                setDragTime(null);
-                onSeek(val);
+                commitSeekDrag(Number((e.target as HTMLInputElement).value));
               }}
               onTouchEnd={(e) => {
                 e.stopPropagation();
-                if (dragTime === null) return;
-                const val = Number((e.target as HTMLInputElement).value);
-                setDragTime(null);
-                onSeek(val);
+                commitSeekDrag(Number((e.target as HTMLInputElement).value));
               }}
               onMouseUp={(e) => {
                 e.stopPropagation();
-                if (dragTime === null) return;
-                const val = Number((e.target as HTMLInputElement).value);
-                setDragTime(null);
-                onSeek(val);
+                commitSeekDrag(Number((e.target as HTMLInputElement).value));
+              }}
+              onPointerCancel={(e) => {
+                e.stopPropagation();
+                commitSeekDrag();
+              }}
+              onTouchCancel={(e) => {
+                e.stopPropagation();
+                commitSeekDrag();
               }}
               onClick={(e) => e.stopPropagation()}
               className="absolute inset-0 w-full h-full opacity-0 cursor-pointer touch-none"
@@ -285,26 +307,16 @@ export const MiniPlayer: React.FC<MiniPlayerProps> = ({
                 step={0.1}
                 value={Math.min(displayTime, safeDuration)}
                 aria-label="Adelantar o atrasar canción"
-                onPointerDown={() => setDragTime(currentTime)}
-                onChange={(e) => setDragTime(Number(e.target.value))}
-                onPointerUp={(e) => {
-                  if (dragTime === null) return;
-                  const val = Number((e.target as HTMLInputElement).value);
-                  setDragTime(null);
-                  onSeek(val);
-                }}
-                onMouseUp={(e) => {
-                  if (dragTime === null) return;
-                  const val = Number((e.target as HTMLInputElement).value);
-                  setDragTime(null);
-                  onSeek(val);
-                }}
-                onKeyUp={(e) => {
-                  const val = Number((e.target as HTMLInputElement).value);
-                  setDragTime(null);
-                  onSeek(val);
-                }}
-                className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
+                onPointerDown={(e) => startSeekDrag(Number((e.target as HTMLInputElement).value))}
+                onTouchStart={(e) => startSeekDrag(Number((e.target as HTMLInputElement).value))}
+                onChange={(e) => moveSeekDrag(Number(e.target.value))}
+                onPointerUp={(e) => commitSeekDrag(Number((e.target as HTMLInputElement).value))}
+                onTouchEnd={(e) => commitSeekDrag(Number((e.target as HTMLInputElement).value))}
+                onMouseUp={(e) => commitSeekDrag(Number((e.target as HTMLInputElement).value))}
+                onPointerCancel={() => commitSeekDrag()}
+                onTouchCancel={() => commitSeekDrag()}
+                onKeyUp={(e) => commitSeekDrag(Number((e.target as HTMLInputElement).value))}
+                className="absolute inset-0 w-full h-full opacity-0 cursor-pointer touch-none"
               />
             </div>
             <span className="text-[11px] font-mono tabular-nums text-zinc-400 w-9">

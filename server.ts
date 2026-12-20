@@ -495,10 +495,215 @@ async function searchYoutube(q: string): Promise<MultiSourceResult[]> {
   }
 }
 
+const SERVER_INDIAN_LANGUAGES = new Set([
+  'hindi', 'punjabi', 'tamil', 'telugu', 'malayalam', 'kannada', 'bengali',
+  'marathi', 'gujarati', 'bhojpuri', 'rajasthani', 'haryanvi', 'odia',
+  'assamese', 'urdu', 'sanskrit', 'konkani', 'maithili', 'sindhi', 'nepali',
+  'instrumental',
+]);
+const SERVER_INDIAN_SCRIPT_RE = /[\u0900-\u0DFF]/;
+const SERVER_INDIAN_KEYWORD_RE =
+  /\b(hindi|punjabi|bollywood|tamil|telugu|malayalam|kannada|bengali|marathi|gujarati|bhojpuri|haryanvi|bhangra|bhajan|aarti|chalisa|mantra|kirtan|dhun|neem\s*karoli|sita\s*ram|ram\s*ram|hanuman|krishna|shiv\s*tandav|qawwali|ghazal|naat|indian|arijit|shreya\s*ghoshal|neha\s*kakkar|yo\s*yo\s*honey|diljit|sidhu\s*moose|badshah|ap\s*dhillon|lata\s*mangeshkar|kishore\s*kumar|pritam|rahman)\b/i;
+const SERVER_NOISE_RE =
+  /\b(karaoke|instrumental|ringtone|tono de llamada|sped\s*up|slowed|reverb|8d\s*audio|8d|tribute\s*to|in\s*the\s*style\s*of|lullaby|parody|parodia|sound\s*effect|snippet|preview|teaser|short\s*edit|ultra\s*gaming|zzang|type\s*beat|originally\s*performed\s*by|backing\s*track|cover\s*mix|remix\s*dj)\b/i;
+const SERVER_STOP_WORDS = new Set([
+  'the', 'and', 'feat', 'ft', 'with', 'de', 'la', 'el', 'del', 'los', 'las',
+  'en', 'con', 'por', 'para', 'un', 'una', 'official', 'oficial', 'video',
+  'audio', 'music', 'lyric', 'lyrics', 'letra', 'hd', '4k', 'visualizer',
+  'topic', 'vevo', 'youtube', 'remix', 'version', 'live', 'vivo',
+]);
+
+function normServerText(s: string): string {
+  return (s || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9\u0900-\u0DFF]+/g, ' ')
+    .trim();
+}
+
+function serverContainsWholePhrase(haystack: string, phrase: string): boolean {
+  const h = normServerText(haystack);
+  const p = normServerText(phrase);
+  if (!h || !p) return false;
+  const escaped = p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(^|\\s)${escaped}(\\s|$)`).test(h);
+}
+
+function tokenizeServerText(s: string): string[] {
+  return normServerText(s)
+    .split(/\s+/)
+    .filter((w) => w.length >= 2 && !SERVER_STOP_WORDS.has(w));
+}
+
+function isServerIndianNoise(text: string, language?: string, query?: string): boolean {
+  const q = query || '';
+  if (SERVER_INDIAN_SCRIPT_RE.test(q) || SERVER_INDIAN_KEYWORD_RE.test(q)) return false;
+  const lang = (language || '').trim().toLowerCase();
+  if (lang && SERVER_INDIAN_LANGUAGES.has(lang)) return true;
+  if (SERVER_INDIAN_SCRIPT_RE.test(text || '')) return true;
+  if (SERVER_INDIAN_KEYWORD_RE.test(text || '')) return true;
+  return false;
+}
+
+function isServerNoiseTitle(title: string, query?: string): boolean {
+  const t = (title || '').normalize('NFKC');
+  const q = (query || '').normalize('NFKC').toLowerCase();
+  const m = SERVER_NOISE_RE.exec(t);
+  if (!m) return false;
+  return !q.includes(m[0].toLowerCase().trim());
+}
+
+function isReliableServerStudioMatch(
+  item: { title: string; artist: string; album?: string; language?: string },
+  query: string
+): boolean {
+  if (isServerIndianNoise(`${item.title} ${item.artist} ${item.album || ''}`, item.language, query)) return false;
+  if (isServerNoiseTitle(item.title, query)) return false;
+  const qNorm = normServerText(query);
+  if (!qNorm) return false;
+  const qTokens = tokenizeServerText(query);
+  const fullArtistMatch = serverContainsWholePhrase(item.artist, query);
+  const fullTitleMatch = serverContainsWholePhrase(item.title, query);
+  if (fullArtistMatch) return true;
+
+  const combined = `${normServerText(item.title)} ${normServerText(item.artist)}`;
+  const combinedWords = new Set(combined.split(/\s+/).filter(Boolean));
+  if (qTokens.length >= 2) {
+    const hits = qTokens.filter((tok) => combinedWords.has(tok)).length;
+    if (hits < qTokens.length) return false;
+    if (normServerText(item.title) === qNorm && !fullArtistMatch) return false;
+    return true;
+  }
+  return fullTitleMatch && !/\b(cover|remix dj|type beat)\b/i.test(item.title);
+}
+
+function extractServerCoreTitle(rawTitle: string): string {
+  return (rawTitle || '')
+    .replace(/\((official|video|audio|lyrics?|letra|hd|4k|en vivo|live|remastered|visualizer|mv|feat\.?[^)]*|ft\.?[^)]*)[^)]*\)/gi, '')
+    .replace(/\[(official|video|audio|lyrics?|letra|hd|4k|visualizer|mv|feat\.?[^\]]*|ft\.?[^\]]*)[^\]]*\]/gi, '')
+    .replace(/\|.*$/, '')
+    .trim();
+}
+
+function isAccurateServerSongMatch(
+  cand: MultiSourceResult,
+  targetTitle: string,
+  targetArtist: string,
+  expectedDuration?: number
+): boolean {
+  const cleanedTarget = extractServerCoreTitle(targetTitle);
+  const targetQuery = `${cleanedTarget} ${targetArtist}`.trim();
+  if (isServerIndianNoise(`${cand.title} ${cand.artist} ${cand.album || ''}`, undefined, targetQuery)) return false;
+  if (isServerNoiseTitle(cand.title, targetTitle)) return false;
+
+  let effectiveTitle = cleanedTarget;
+  let effectiveArtist = (targetArtist || '')
+    .replace(/\s*(vevo|official|music|topic)\s*$/i, '')
+    .split(/\s*(?:&|,|\/|\bfeat\.?\b|\bft\.?\b|\bwith\b|\bx\b)\s*/i)[0]
+    .trim();
+
+  const dashSplit = cleanedTarget.split(/\s+[-–—]\s+/);
+  if (dashSplit.length >= 2) {
+    const left = dashSplit[0].trim();
+    const right = dashSplit.slice(1).join(' ').trim();
+    const leftNorm = normServerText(left);
+    const artistNorm = normServerText(effectiveArtist);
+    if (artistNorm && (leftNorm.includes(artistNorm) || artistNorm.includes(leftNorm))) {
+      effectiveTitle = right;
+    } else if (artistNorm && normServerText(right).includes(artistNorm)) {
+      effectiveTitle = left;
+    } else {
+      effectiveTitle = right;
+      if (!effectiveArtist) effectiveArtist = left;
+    }
+  }
+
+  const titleTokens = tokenizeServerText(effectiveTitle);
+  const artistTokens = tokenizeServerText(effectiveArtist);
+  const candTitleNorm = normServerText(cand.title);
+  const candArtistNorm = normServerText(cand.artist);
+  const candAll = `${candTitleNorm} ${candArtistNorm}`;
+  const candTitleWords = new Set(candTitleNorm.split(/\s+/).filter(Boolean));
+  const candAllWords = new Set(candAll.split(/\s+/).filter(Boolean));
+
+  if (titleTokens.length === 0) return false;
+  const titleHits = titleTokens.filter((w) => candTitleWords.has(w) || (w.length >= 5 && candTitleNorm.includes(w))).length;
+  const titleCoverage = titleHits / titleTokens.length;
+  if (titleTokens.length === 1 && titleHits === 0) return false;
+  if (titleTokens.length === 2 && titleHits < 2) return false;
+  if (titleTokens.length >= 3 && titleCoverage < 0.7) return false;
+
+  const genericArtist = /^(youtube|music|official|topic|vevo|7clouds|lyrics?)$/i.test(effectiveArtist);
+  if (artistTokens.length > 0 && !genericArtist) {
+    const artistHits = artistTokens.filter((w) => candAllWords.has(w) || (w.length >= 4 && candAll.includes(w))).length;
+    const exactFullTitle = candTitleNorm === normServerText(effectiveTitle);
+    if (artistHits === 0 && !exactFullTitle) return false;
+  }
+
+  if (expectedDuration && expectedDuration > 60 && cand.duration > 35) {
+    if (Math.abs(cand.duration - expectedDuration) > 65) return false;
+  }
+
+  return true;
+}
+
+function scoreServerSearchRelevance(item: MultiSourceResult, query: string): number {
+  const qNorm = normServerText(query);
+  const tNorm = normServerText(item.title);
+  const aNorm = normServerText(item.artist);
+  const combined = `${tNorm} ${aNorm}`.trim();
+  if (!qNorm || !combined) return -100;
+
+  const qTokens = tokenizeServerText(query);
+  const titleWords = new Set(tNorm.split(/\s+/).filter(Boolean));
+  const artistWords = new Set(aNorm.split(/\s+/).filter(Boolean));
+
+  let matched = 0;
+  let exactHits = 0;
+  for (const tok of qTokens) {
+    if (titleWords.has(tok) || artistWords.has(tok)) {
+      matched += 1;
+      exactHits += 1;
+    } else if (tok.length >= 4 && combined.includes(tok)) {
+      matched += 0.6;
+    }
+  }
+
+  const coverage = qTokens.length > 0 ? matched / qTokens.length : 0;
+  const fullPhraseInArtist = serverContainsWholePhrase(item.artist, query);
+  const fullPhraseInTitle = serverContainsWholePhrase(item.title, query);
+  const fullPhraseCombined = serverContainsWholePhrase(combined, query);
+
+  if (qTokens.length >= 2 && exactHits === 0) return -150;
+  if (qTokens.length >= 2 && coverage < 0.6 && !fullPhraseCombined) return -120;
+  if (qTokens.length === 1 && exactHits === 0 && !fullPhraseCombined) return -120;
+
+  let score = coverage * 120;
+  if (fullPhraseInArtist) score += 85;
+  if (fullPhraseInTitle) score += 70;
+  else if (fullPhraseCombined) score += 50;
+  if (aNorm === qNorm || tNorm === qNorm) score += 60;
+
+  if (item.sourceApp === 'YouTube') score += 32;
+  if (item.sourceApp === 'Estudio 320k') score += fullPhraseInArtist || (fullPhraseInTitle && coverage >= 0.99) ? 38 : 10;
+  if (item.sourceApp === 'Audius') score += 12;
+  if (item.sourceApp === 'Internet Archive') score += 8;
+
+  if (/\b(cover|sped up|slowed|karaoke|instrumental|type beat|remix dj|parody|1 hour|1 hora)\b/i.test(tNorm) &&
+      !/\b(cover|sped up|slowed|karaoke|instrumental|type beat|remix|parody)\b/i.test(qNorm)) {
+    score -= 90;
+  }
+  return score;
+}
+
 async function searchStudioFull(q: string): Promise<MultiSourceResult[]> {
   const results: MultiSourceResult[] = [];
   const seen = new Set<string>();
-  const pushItem = (item: MultiSourceResult) => {
+  const pushItem = (item: MultiSourceResult, language?: string) => {
+    if (!isReliableServerStudioMatch({ title: item.title, artist: item.artist, album: item.album, language }, q)) {
+      return;
+    }
     const key = `${item.title.toLowerCase()}-${item.artist.toLowerCase()}`;
     if (!item.audioStreamUrl || seen.has(key)) return;
     seen.add(key);
@@ -518,6 +723,7 @@ async function searchStudioFull(q: string): Promise<MultiSourceResult[]> {
               id: string;
               name?: string;
               duration?: string | number;
+              language?: string;
               primaryArtists?: string;
               album?: { name?: string };
               image?: Array<{ quality?: string; link?: string }>;
@@ -528,7 +734,7 @@ async function searchStudioFull(q: string): Promise<MultiSourceResult[]> {
         };
         for (const s of data.data?.results || []) {
           if (!Array.isArray(s.downloadUrl) || s.downloadUrl.length === 0) continue;
-          const bestAudio = s.downloadUrl[s.downloadUrl.length - 1]?.link || '';
+          const bestAudio = (s.downloadUrl[s.downloadUrl.length - 1]?.link || '').replace(/^http:\/\/([^\s/]*saavncdn\.com)/i, 'https://$1');
           const bestCover = s.image?.[s.image.length - 1]?.link || '';
           pushItem({
             id: `studio-${s.id}`,
@@ -545,7 +751,7 @@ async function searchStudioFull(q: string): Promise<MultiSourceResult[]> {
             externalPageUrl: s.url,
             downloadableDirect: true,
             maxQualityLabel: 'MP3 / M4A 320 kbps',
-          });
+          }, s.language);
         }
       } catch {
         // ignore mirror failure
@@ -564,6 +770,7 @@ async function searchStudioFull(q: string): Promise<MultiSourceResult[]> {
               id: string;
               name?: string;
               duration?: string | number;
+              language?: string;
               artists?: { primary?: Array<{ name?: string }> };
               album?: { name?: string };
               image?: Array<{ url?: string; link?: string }>;
@@ -575,7 +782,7 @@ async function searchStudioFull(q: string): Promise<MultiSourceResult[]> {
         for (const s of data.data?.results || []) {
           const dls = s.downloadUrl || [];
           const bestDl = dls[dls.length - 1];
-          const bestAudio = bestDl?.url || bestDl?.link || '';
+          const bestAudio = (bestDl?.url || bestDl?.link || '').replace(/^http:\/\/([^\s/]*saavncdn\.com)/i, 'https://$1');
           const bestImg = s.image?.[s.image.length - 1];
           const bestCover = bestImg?.url || bestImg?.link || '';
           const artistNames = (s.artists?.primary || []).map((a) => a.name).filter(Boolean).join(', ');
@@ -594,7 +801,7 @@ async function searchStudioFull(q: string): Promise<MultiSourceResult[]> {
             externalPageUrl: s.url,
             downloadableDirect: true,
             maxQualityLabel: 'MP3 / M4A 320 kbps',
-          });
+          }, s.language);
         }
       } catch {
         // ignore mirror failure
@@ -1092,12 +1299,12 @@ async function startServer() {
   function isOriginalFullResult(item: MultiSourceResult, query: string): boolean {
     if (!item.isFullTrack) return false;
     if (item.duration > 0 && item.duration <= 35) return false;
-    const m = NON_ORIGINAL_NOISE_RE.exec(item.title || '');
-    if (m && !query.toLowerCase().includes(m[0].toLowerCase().trim())) return false;
+    if (isServerNoiseTitle(item.title, query)) return false;
+    if (isServerIndianNoise(`${item.title} ${item.artist} ${item.album || ''}`, undefined, query)) return false;
     return true;
   }
 
-  // Unified Multi-App Music & Video Search (Strictly full-length original songs & videos, NO 30s previews!)
+  // Unified Multi-App Music & Video Search (Strictly full-length, accurate & zero Indian noise unless searched!)
   app.get('/api/search-music', async (req, res) => {
     const q = String(req.query.q || '').trim();
     const source = String(req.query.source || 'all').toLowerCase();
@@ -1111,25 +1318,23 @@ async function startServer() {
     if (source === 'all' || source === 'youtube') tasks.push(searchYoutube(q));
     if (source === 'all' || source === 'audius') tasks.push(searchAudius(q));
     if (source === 'all' || source === 'archive') tasks.push(searchArchive(q));
-    // Apple Music / Deezer 30-second previews are strictly excluded!
 
     const batches = await Promise.all(tasks);
-    const combined = batches.flat().filter((item) => isOriginalFullResult(item, q));
-    // Promote full-length studio 320k & YouTube versions first
-    combined.sort((a, b) => {
-      if (a.sourceApp === 'Estudio 320k' && b.sourceApp !== 'Estudio 320k') return -1;
-      if (b.sourceApp === 'Estudio 320k' && a.sourceApp !== 'Estudio 320k') return 1;
-      if (a.sourceApp === 'YouTube' && b.sourceApp !== 'YouTube') return -1;
-      if (b.sourceApp === 'YouTube' && a.sourceApp !== 'YouTube') return 1;
-      return 0;
-    });
-    res.json({ results: combined });
+    const scored = batches
+      .flat()
+      .filter((item) => isOriginalFullResult(item, q))
+      .map((item) => ({ item, score: scoreServerSearchRelevance(item, q) }))
+      .filter(({ score }) => score > -100);
+
+    scored.sort((a, b) => b.score - a.score);
+    res.json({ results: scored.map((entry) => entry.item) });
   });
 
   async function tryExtractYoutubeDirect(videoId: string): Promise<{ audioUrl: string | null; videoUrl: string | null } | null> {
+    // 1. Try YouTube Innertube clients
     try {
       const yt = await getInnertube();
-      for (const client of ['IOS', 'ANDROID', 'TV_EMBEDDED', 'MWEB', 'WEB'] as const) {
+      for (const client of ['IOS', 'ANDROID', 'MWEB', 'WEB'] as const) {
         try {
           const info = await yt.getBasicInfo(videoId, { client });
           if (info.playability_status?.status === 'OK' && info.streaming_data) {
@@ -1151,8 +1356,52 @@ async function startServer() {
         }
       }
     } catch {
-      // ignore
+      // ignore and fall through to Piped mirrors
     }
+
+    // 2. Fallback: public Piped stream API mirrors (returns direct CORS-open MP4/M4A/HLS URLs)
+    const pipedBases = [
+      'https://api.piped.private.coffee',
+      'https://pipedapi.kavin.rocks',
+      'https://pipedapi.reallyaweso.me',
+    ];
+    for (const base of pipedBases) {
+      try {
+        const resp = await fetch(`${base}/streams/${encodeURIComponent(videoId)}`, {
+          headers: { 'User-Agent': 'Mozilla/5.0' },
+          signal: AbortSignal.timeout(5500),
+        });
+        if (!resp.ok) continue;
+        const data = (await resp.json()) as {
+          hls?: string;
+          audioStreams?: Array<{ url?: string; mimeType?: string; bitrate?: number }>;
+          videoStreams?: Array<{ url?: string; mimeType?: string; quality?: string; videoOnly?: boolean }>;
+        };
+        const audioStreams = (data.audioStreams || []).filter((s) => s && s.url && /^https?:\/\//i.test(s.url));
+        audioStreams.sort((a, b) => {
+          const aMp4 = (a.mimeType || '').includes('mp4') ? 50000 : 0;
+          const bMp4 = (b.mimeType || '').includes('mp4') ? 50000 : 0;
+          return (b.bitrate || 0) + bMp4 - ((a.bitrate || 0) + aMp4);
+        });
+        const muxedVideos = (data.videoStreams || []).filter(
+          (v) => v && v.url && /^https?:\/\//i.test(v.url) && !v.videoOnly && (v.mimeType || '').includes('mp4')
+        );
+        muxedVideos.sort((a, b) => {
+          const ah = parseInt(String(a.quality || '').replace(/\D+/g, ''), 10) || 0;
+          const bh = parseInt(String(b.quality || '').replace(/\D+/g, ''), 10) || 0;
+          return bh - ah;
+        });
+        const hlsUrl = data.hls && /^https?:\/\//i.test(data.hls) ? data.hls : null;
+        const videoUrl = muxedVideos[0]?.url || hlsUrl || null;
+        const audioUrl = audioStreams[0]?.url || videoUrl || null;
+        if (audioUrl || videoUrl) {
+          return { audioUrl, videoUrl };
+        }
+      } catch {
+        continue;
+      }
+    }
+
     return null;
   }
 
@@ -1181,9 +1430,11 @@ async function startServer() {
 
     const cleanQuery =
       (title || '')
-        .replace(/\((official|video|audio|lyrics?|hd|4k|en vivo|live|remastered|feat\.?[^)]*)[^)]*\)/gi, '')
-        .replace(/\[(official|video|audio|lyrics?|hd|4k)[^\]]*\]/gi, '')
-        .replace(/[-|]+/g, ' ')
+        .replace(/\|.*$/, '')
+        .replace(/\((official|video|audio|lyrics?|letra|hd|4k|en vivo|live|remastered|visualizer|feat\.?[^)]*)[^)]*\)/gi, '')
+        .replace(/\[(official|video|audio|lyrics?|letra|hd|4k|visualizer)[^\]]*\]/gi, '')
+        .replace(/[-–—|]+/g, ' ')
+        .replace(/\s+/g, ' ')
         .trim() || `${artist || ''} ${title || ''}`.trim();
 
     const [studio, audius, archive] = await Promise.all([
@@ -1192,12 +1443,16 @@ async function startServer() {
       searchArchive(cleanQuery),
     ]);
 
-    let fullTracks = [...studio, ...audius, ...archive].filter((item) => isOriginalFullResult(item, cleanQuery));
+    let fullTracks = [...studio, ...audius, ...archive].filter(
+      (item) => isOriginalFullResult(item, cleanQuery) && isAccurateServerSongMatch(item, title || cleanQuery, artist || '')
+    );
     if (fullTracks.length === 0) {
       const shortQuery = cleanQuery.split(/\s+/).slice(0, 3).join(' ');
       if (shortQuery && shortQuery !== cleanQuery) {
         const [s2, a2] = await Promise.all([searchStudioFull(shortQuery), searchAudius(shortQuery)]);
-        fullTracks = [...s2, ...a2].filter((item) => isOriginalFullResult(item, shortQuery));
+        fullTracks = [...s2, ...a2].filter(
+          (item) => isOriginalFullResult(item, shortQuery) && isAccurateServerSongMatch(item, title || cleanQuery, artist || '')
+        );
       }
     }
     const alternatives = fullTracks.slice(0, 12);
@@ -1209,27 +1464,56 @@ async function startServer() {
 
   // Resolve ANY track (Apple Music / Deezer / Album / YouTube) to its best FULL-LENGTH audio or video stream
   app.post('/api/resolve-full-track', async (req, res) => {
-    const { title, artist, mode = 'audio', youtubeId, expectedDuration } = req.body as {
+    const { title, artist, mode = 'audio', youtubeId, expectedDuration, excludeUrls = [] } = req.body as {
       title?: string;
       artist?: string;
       mode?: 'audio' | 'video';
       youtubeId?: string;
       expectedDuration?: number;
+      excludeUrls?: string[];
+    };
+
+    const unwrapProxy = (u?: string | null) => {
+      if (!u) return '';
+      if (u.startsWith('/api/proxy?url=')) {
+        try {
+          return decodeURIComponent(u.replace('/api/proxy?url=', ''));
+        } catch {
+          return u;
+        }
+      }
+      return u;
+    };
+    const excludedSet = new Set<string>();
+    if (Array.isArray(excludeUrls)) {
+      for (const raw of excludeUrls) {
+        if (!raw) continue;
+        const trimmed = String(raw).trim();
+        excludedSet.add(trimmed);
+        const unwrapped = unwrapProxy(trimmed);
+        if (unwrapped) excludedSet.add(unwrapped);
+      }
+    }
+    const isExcluded = (u?: string | null) => {
+      if (!u) return true;
+      const trimmed = u.trim();
+      return excludedSet.has(trimmed) || excludedSet.has(unwrapProxy(trimmed));
     };
 
     if (youtubeId) {
       const direct = await tryExtractYoutubeDirect(youtubeId);
       const picked = mode === 'video' ? direct?.videoUrl || direct?.audioUrl : direct?.audioUrl || direct?.videoUrl;
-      if (picked) {
+      if (picked && !isExcluded(picked)) {
         res.json({ url: picked, isFullTrack: true, resolvedSource: 'YouTube Directo', alternatives: [] });
         return;
       }
     }
 
     const cleanTitle = (title || '')
-      .replace(/\((official|video|audio|lyrics?|hd|4k|en vivo|live|remastered|feat\.?[^)]*|ft\.?[^)]*)[^)]*\)/gi, '')
-      .replace(/\[(official|video|audio|lyrics?|hd|4k|feat\.?[^\]]*|ft\.?[^\]]*)[^\]]*\]/gi, '')
-      .replace(/[-|&]+/g, ' ')
+      .replace(/\|.*$/, '')
+      .replace(/\((official|video|audio|lyrics?|letra|hd|4k|en vivo|live|remastered|visualizer|feat\.?[^)]*|ft\.?[^)]*)[^)]*\)/gi, '')
+      .replace(/\[(official|video|audio|lyrics?|letra|hd|4k|visualizer|feat\.?[^\]]*|ft\.?[^\]]*)[^\]]*\]/gi, '')
+      .replace(/[-–—|&]+/g, ' ')
       .replace(/\s+/g, ' ')
       .trim();
     const rawArtist = (artist || '')
@@ -1314,21 +1598,23 @@ async function startServer() {
       }
     }
 
-    const candidates = [...studio, ...audius, ...archive, ...ytList].sort(
-      (a, b) => matchScore(b) - matchScore(a)
-    );
+    const candidates = [...studio, ...audius, ...archive, ...ytList]
+      .filter((c) => isAccurateServerSongMatch(c, title || cleanTitle, artist || rawArtist, expectedDuration))
+      .sort((a, b) => matchScore(b) - matchScore(a));
 
     if (mode === 'video') {
-      const directVid = archive.find((a) => a.hasVideo && a.videoStreamUrl && matchScore(a) >= 120);
+      const directVid = candidates.find(
+        (a) => a.hasVideo && a.videoStreamUrl && !isExcluded(a.videoStreamUrl)
+      );
       if (directVid?.videoStreamUrl) {
-        res.json({ url: directVid.videoStreamUrl, isFullTrack: true, resolvedSource: 'Internet Archive', alternatives: candidates.slice(0, 10) });
+        res.json({ url: directVid.videoStreamUrl, isFullTrack: true, resolvedSource: directVid.sourceApp, alternatives: candidates.slice(0, 12) });
         return;
       }
-      for (const yt of ytList.slice(0, 3)) {
+      for (const yt of candidates.filter((c) => c.youtubeId).slice(0, 5)) {
         if (!yt.youtubeId) continue;
         const direct = await tryExtractYoutubeDirect(yt.youtubeId);
-        if (direct?.videoUrl) {
-          res.json({ url: direct.videoUrl, isFullTrack: true, resolvedSource: 'YouTube Video Completo', duration: yt.duration, alternatives: candidates.slice(0, 10) });
+        if (direct?.videoUrl && !isExcluded(direct.videoUrl)) {
+          res.json({ url: direct.videoUrl, isFullTrack: true, resolvedSource: 'YouTube Video Completo', duration: yt.duration, alternatives: candidates.slice(0, 12) });
           return;
         }
       }
@@ -1338,7 +1624,7 @@ async function startServer() {
       (a) =>
         a.isFullTrack &&
         Boolean(a.audioStreamUrl) &&
-        matchScore(a) >= 120 &&
+        !isExcluded(a.audioStreamUrl) &&
         (a.duration === 0 || a.duration > 35)
     );
     if (bestAudio?.audioStreamUrl) {
@@ -1347,22 +1633,23 @@ async function startServer() {
         isFullTrack: true,
         resolvedSource: bestAudio.sourceApp,
         duration: bestAudio.duration,
-        alternatives: candidates.slice(0, 10),
+        alternatives: candidates.slice(0, 12),
       });
       return;
     }
 
-    for (const yt of ytList.slice(0, 3)) {
+    for (const yt of candidates.filter((c) => c.youtubeId).slice(0, 5)) {
       if (!yt.youtubeId) continue;
       const direct = await tryExtractYoutubeDirect(yt.youtubeId);
       const picked = mode === 'video' ? direct?.videoUrl || direct?.audioUrl : direct?.audioUrl || direct?.videoUrl;
-      if (picked) {
-        res.json({ url: picked, isFullTrack: true, resolvedSource: 'YouTube Completo', duration: yt.duration, alternatives: candidates.slice(0, 10) });
+      if (picked && !isExcluded(picked)) {
+        res.json({ url: picked, isFullTrack: true, resolvedSource: 'YouTube Completo', duration: yt.duration, alternatives: candidates.slice(0, 12) });
         return;
       }
     }
 
-    res.json({ url: '', isFullTrack: false, alternatives: candidates.slice(0, 10) });
+    // NEVER fall back to an unrelated song!
+    res.json({ url: '', isFullTrack: false, alternatives: candidates.slice(0, 12) });
   });
 
   // Sonora Vault Endpoints: persistent special archive folder (sonora_vault/) & portable .sonorapack
@@ -1653,35 +1940,64 @@ async function startServer() {
         }
       }
 
-      const ff = spawn('ffmpeg', args);
-      let stderrText = '';
-      ff.stderr.on('data', (chunk) => {
-        stderrText += chunk.toString();
-      });
+      const runFfmpeg = (ffArgs: string[]): Promise<{ code: number | null; stderr: string }> =>
+        new Promise((resolve) => {
+          const proc = spawn('ffmpeg', ffArgs);
+          activeFf = proc;
+          let stderr = '';
+          proc.stderr.on('data', (chunk) => {
+            stderr += chunk.toString();
+          });
+          proc.on('error', (err) => {
+            resolve({ code: -1, stderr: err.message });
+          });
+          proc.on('close', (code) => {
+            resolve({ code, stderr });
+          });
+        });
 
+      const downloadDirectFallback = async (): Promise<{ ok: boolean; mimeType?: string; error?: string }> => {
+        const chromeUa =
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+        try {
+          let upstream = await fetch(inputUrl, {
+            headers: { 'User-Agent': chromeUa, Accept: '*/*' },
+            signal: AbortSignal.timeout(45000),
+          });
+          if (!upstream.ok && (upstream.status === 403 || upstream.status === 400 || upstream.status === 406)) {
+            upstream = await fetch(inputUrl, {
+              headers: { Accept: '*/*' },
+              signal: AbortSignal.timeout(45000),
+            });
+          }
+          if (!upstream.ok) {
+            return { ok: false, error: `Upstream HTTP ${upstream.status}` };
+          }
+          const arrayBuf = await upstream.arrayBuffer();
+          const buf = Buffer.from(arrayBuf);
+          if (buf.length < 1024) {
+            return { ok: false, error: 'Archivo remoto vacío' };
+          }
+          fs.writeFileSync(vaultFilePath, buf);
+          return { ok: true, mimeType: upstream.headers.get('content-type') || undefined };
+        } catch (err) {
+          return { ok: false, error: err instanceof Error ? err.message : 'Error descargando fuente directa' };
+        }
+      };
+
+      let activeFf: ReturnType<typeof spawn> | null = null;
       let aborted = false;
       req.on('close', () => {
         if (!res.writableEnded) {
           aborted = true;
-          if (!ff.killed) ff.kill('SIGKILL');
+          if (activeFf && !activeFf.killed) activeFf.kill('SIGKILL');
         }
       });
 
-      ff.on('close', async (code) => {
-        cleanupTmpCover();
-        if (aborted) {
-          if (fs.existsSync(vaultFilePath)) fs.unlinkSync(vaultFilePath);
-          return;
-        }
-        if (code !== 0 || !fs.existsSync(vaultFilePath)) {
-          if (!res.headersSent) {
-            res.status(500).json({ error: `Error al convertir archivo (${stderrText.slice(0, 120)})` });
-          }
-          return;
-        }
-
+      const sendFinalFile = async (overrideMime?: string) => {
         const stat = fs.statSync(vaultFilePath);
-        const durationSec = await probeDurationSeconds(vaultFilePath);
+        const durationSec = await probeDurationSeconds(vaultFilePath).catch(() => 0);
+        const finalMime = overrideMime || mimeMap[ext] || 'application/octet-stream';
 
         if (saveToVault) {
           const items = readVaultItems().filter((it) => it.filename !== vaultFileName);
@@ -1696,7 +2012,7 @@ async function startServer() {
             format: mode === 'video' ? 'MP4' : format,
             quality: mode === 'video' ? `${resolutionRaw}p` : `${bitrateRaw} kbps`,
             filename: vaultFileName,
-            mimeType: mimeMap[ext] || 'application/octet-stream',
+            mimeType: finalMime,
             sizeBytes: stat.size,
             sourceApp,
             isFullTrack: durationSec >= 40 || inputUrl.includes('audius.co') || inputUrl.includes('archive.org'),
@@ -1705,7 +2021,7 @@ async function startServer() {
           writeVaultItems([entry, ...items]);
         }
 
-        res.setHeader('Content-Type', mimeMap[ext] || 'application/octet-stream');
+        res.setHeader('Content-Type', finalMime);
         res.setHeader('Content-Length', String(stat.size));
         res.setHeader('Content-Disposition', `attachment; filename="${outName}"`);
         res.setHeader('X-Sonora-Vault-File', vaultFileName);
@@ -1716,7 +2032,56 @@ async function startServer() {
           }
         });
         stream.pipe(res);
-      });
+      };
+
+      // Stage 1: Full FFmpeg transcode with requested format & embedded cover art
+      let result = await runFfmpeg(args);
+      if (aborted) {
+        cleanupTmpCover();
+        if (fs.existsSync(vaultFilePath)) fs.unlinkSync(vaultFilePath);
+        return;
+      }
+
+      // Stage 2: Retry FFmpeg stripped (no cover art, no -reconnect flags) if stage 1 failed
+      if (result.code !== 0 || !fs.existsSync(vaultFilePath) || fs.statSync(vaultFilePath).size < 1024) {
+        const simpleArgs: string[] = ['-y', '-hide_banner', '-loglevel', 'error', '-i', inputUrl];
+        if (mode === 'video') {
+          simpleArgs.push('-c', 'copy', '-movflags', '+faststart', '-f', 'mp4', vaultFilePath);
+        } else {
+          const kbps = ['128', '192', '256', '320'].includes(bitrateRaw) ? `${bitrateRaw}k` : '192k';
+          simpleArgs.push('-vn', '-c:a', 'libmp3lame', '-b:a', kbps, '-id3v2_version', '3', '-f', 'mp3', vaultFilePath);
+        }
+        result = await runFfmpeg(simpleArgs);
+        if (aborted) {
+          cleanupTmpCover();
+          if (fs.existsSync(vaultFilePath)) fs.unlinkSync(vaultFilePath);
+          return;
+        }
+      }
+
+      cleanupTmpCover();
+
+      // Stage 3: Bypass FFmpeg completely and download the raw stream straight into vaultFilePath
+      if (result.code !== 0 || !fs.existsSync(vaultFilePath) || fs.statSync(vaultFilePath).size < 1024) {
+        if (fs.existsSync(vaultFilePath)) {
+          try { fs.unlinkSync(vaultFilePath); } catch { /* ignore */ }
+        }
+        const directRes = await downloadDirectFallback();
+        if (aborted) {
+          if (fs.existsSync(vaultFilePath)) fs.unlinkSync(vaultFilePath);
+          return;
+        }
+        if (!directRes.ok || !fs.existsSync(vaultFilePath)) {
+          if (!res.headersSent) {
+            res.status(502).json({ error: directRes.error || `Error al convertir archivo (${result.stderr.slice(0, 120)})` });
+          }
+          return;
+        }
+        await sendFinalFile(directRes.mimeType);
+        return;
+      }
+
+      await sendFinalFile();
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Error en descarga/conversión.';
       if (!res.headersSent) {
@@ -1948,17 +2313,25 @@ npx @bubblewrap/cli build
       }
       const parsed = await validateExternalUrl(rawUrl);
       const forwardHeaders: Record<string, string> = {
-        'User-Agent': 'SonoraMediaClient/1.0',
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
         'Accept': '*/*',
       };
       if (req.headers.range) {
         forwardHeaders['Range'] = String(req.headers.range);
       }
 
-      const upstream = await fetch(parsed.toString(), {
+      let upstream = await fetch(parsed.toString(), {
         headers: forwardHeaders,
         signal: upstreamCtrl.signal,
       });
+      if (!upstream.ok && (upstream.status === 403 || upstream.status === 400 || upstream.status === 406)) {
+        const retryHeaders: Record<string, string> = { 'Accept': '*/*' };
+        if (req.headers.range) retryHeaders['Range'] = String(req.headers.range);
+        upstream = await fetch(parsed.toString(), {
+          headers: retryHeaders,
+          signal: upstreamCtrl.signal,
+        });
+      }
       if (!upstream.ok && upstream.status !== 206) {
         res.status(upstream.status).json({ error: `Error remoto ${upstream.status}` });
         return;

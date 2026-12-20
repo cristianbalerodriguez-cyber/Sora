@@ -11,6 +11,7 @@ import {
   Sliders,
 } from 'lucide-react';
 import { MediaItem } from '../types/media';
+import { getVisualizerBarSkin } from '../data/skins';
 import { GlowingPlayButton } from './GlowingPlayButton';
 
 interface MiniPlayerProps {
@@ -19,7 +20,9 @@ interface MiniPlayerProps {
   currentTime: number;
   duration: number;
   playButtonSkinId?: string;
+  visualizerBarSkinId?: string;
   onTogglePlay: () => void;
+  onSeek: (seconds: number) => void;
   onToggleFavorite: (id: string) => void;
   onNext: () => void;
   onPrev: () => void;
@@ -42,7 +45,9 @@ export const MiniPlayer: React.FC<MiniPlayerProps> = ({
   currentTime,
   duration,
   playButtonSkinId,
+  visualizerBarSkinId,
   onTogglePlay,
+  onSeek,
   onToggleFavorite,
   onNext,
   onPrev,
@@ -51,9 +56,14 @@ export const MiniPlayer: React.FC<MiniPlayerProps> = ({
   onOpenEq,
   overlayOpen = false,
 }) => {
+  const [dragTime, setDragTime] = React.useState<number | null>(null);
+
   if (!track) return null;
 
-  const progress = duration > 0 ? Math.min(100, (currentTime / duration) * 100) : 0;
+  const barSkin = getVisualizerBarSkin(visualizerBarSkinId);
+  const safeDuration = duration > 0 ? duration : 1;
+  const displayTime = dragTime !== null ? dragTime : currentTime;
+  const progress = duration > 0 ? Math.min(100, Math.max(0, (displayTime / safeDuration) * 100)) : 0;
   const isLongTitle = track.title.length > 22;
 
   return (
@@ -123,11 +133,61 @@ export const MiniPlayer: React.FC<MiniPlayerProps> = ({
             </button>
           </div>
 
-          {/* Minimal bottom progress bar */}
-          <div className="absolute bottom-0 left-2 right-2 h-[2px] bg-white/20 rounded-full overflow-hidden">
-            <div
-              className="h-full transition-[width] duration-200"
-              style={{ width: `${progress}%`, backgroundColor: 'var(--sonora-accent)' }}
+          {/* Interactive bottom progress scrubber (tap or drag to seek anytime) */}
+          <div
+            className="absolute bottom-0 left-1 right-1 h-4 flex items-end pb-0.5 z-10"
+            onClick={(e) => e.stopPropagation()}
+            onPointerDown={(e) => e.stopPropagation()}
+            onTouchStart={(e) => e.stopPropagation()}
+          >
+            <div className="relative w-full h-[3px] bg-white/20 rounded-full overflow-hidden pointer-events-none">
+              <div
+                className="h-full rounded-full"
+                style={{ width: `${progress}%`, background: barSkin.cssGradient }}
+              />
+            </div>
+            <input
+              type="range"
+              min={0}
+              max={safeDuration}
+              step={0.1}
+              value={Math.min(displayTime, safeDuration)}
+              aria-label="Adelantar o atrasar canción"
+              onPointerDown={(e) => {
+                e.stopPropagation();
+                setDragTime(currentTime);
+              }}
+              onTouchStart={(e) => {
+                e.stopPropagation();
+                setDragTime(currentTime);
+              }}
+              onChange={(e) => {
+                e.stopPropagation();
+                setDragTime(Number(e.target.value));
+              }}
+              onPointerUp={(e) => {
+                e.stopPropagation();
+                if (dragTime === null) return;
+                const val = Number((e.target as HTMLInputElement).value);
+                setDragTime(null);
+                onSeek(val);
+              }}
+              onTouchEnd={(e) => {
+                e.stopPropagation();
+                if (dragTime === null) return;
+                const val = Number((e.target as HTMLInputElement).value);
+                setDragTime(null);
+                onSeek(val);
+              }}
+              onMouseUp={(e) => {
+                e.stopPropagation();
+                if (dragTime === null) return;
+                const val = Number((e.target as HTMLInputElement).value);
+                setDragTime(null);
+                onSeek(val);
+              }}
+              onClick={(e) => e.stopPropagation()}
+              className="absolute inset-0 w-full h-full opacity-0 cursor-pointer touch-none"
             />
           </div>
         </div>
@@ -205,12 +265,46 @@ export const MiniPlayer: React.FC<MiniPlayerProps> = ({
 
           <div className="w-full flex items-center gap-2.5">
             <span className="text-[11px] font-mono tabular-nums text-zinc-400 w-9 text-right">
-              {formatTime(currentTime)}
+              {formatTime(displayTime)}
             </span>
-            <div className="flex-1 h-1 bg-white/15 rounded-full overflow-hidden">
+            <div className="relative flex-1 flex items-center h-5 group">
+              <div className="w-full h-1 bg-white/15 rounded-full overflow-hidden pointer-events-none">
+                <div
+                  className="h-full rounded-full"
+                  style={{ width: `${progress}%`, background: barSkin.cssGradient }}
+                />
+              </div>
               <div
-                className="h-full rounded-full"
-                style={{ width: `${progress}%`, backgroundColor: 'var(--sonora-accent)' }}
+                className="absolute w-3 h-3 rounded-full bg-white shadow pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity -translate-x-1/2"
+                style={{ left: `${progress}%` }}
+              />
+              <input
+                type="range"
+                min={0}
+                max={safeDuration}
+                step={0.1}
+                value={Math.min(displayTime, safeDuration)}
+                aria-label="Adelantar o atrasar canción"
+                onPointerDown={() => setDragTime(currentTime)}
+                onChange={(e) => setDragTime(Number(e.target.value))}
+                onPointerUp={(e) => {
+                  if (dragTime === null) return;
+                  const val = Number((e.target as HTMLInputElement).value);
+                  setDragTime(null);
+                  onSeek(val);
+                }}
+                onMouseUp={(e) => {
+                  if (dragTime === null) return;
+                  const val = Number((e.target as HTMLInputElement).value);
+                  setDragTime(null);
+                  onSeek(val);
+                }}
+                onKeyUp={(e) => {
+                  const val = Number((e.target as HTMLInputElement).value);
+                  setDragTime(null);
+                  onSeek(val);
+                }}
+                className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
               />
             </div>
             <span className="text-[11px] font-mono tabular-nums text-zinc-400 w-9">

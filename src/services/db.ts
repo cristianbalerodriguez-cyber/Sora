@@ -211,6 +211,7 @@ export function loadAppSettings(): AppSettings {
     avatarLetter: 'R',
     profileName: '',
     playButtonSkinId: 'spotify-green',
+    visualizerBarSkinId: 'accent-bars',
   };
   try {
     const raw = localStorage.getItem(LS_SETTINGS_KEY);

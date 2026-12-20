@@ -25,11 +25,114 @@ export function isPreviewUrl(url?: string | null): boolean {
 }
 
 const NON_ORIGINAL_NOISE_RE =
-  /\b(karaoke|instrumental|ringtone|tono de llamada|sped\s*up|slowed|reverb|8d\s*audio|8d|tribute\s*to|in\s*the\s*style\s*of|lullaby|parody|parodia|sound\s*effect|snippet|preview|teaser|short\s*edit|ultra\s*gaming|zzang)\b/i;
+  /\b(karaoke|instrumental|ringtone|tono de llamada|sped\s*up|slowed|reverb|8d\s*audio|8d|tribute\s*to|in\s*the\s*style\s*of|lullaby|parody|parodia|sound\s*effect|snippet|preview|teaser|short\s*edit|ultra\s*gaming|zzang|type\s*beat|originally\s*performed\s*by|backing\s*track|cover\s*mix|remix\s*dj)\b/i;
+
+export const INDIAN_LANGUAGES = new Set([
+  'hindi',
+  'punjabi',
+  'tamil',
+  'telugu',
+  'malayalam',
+  'kannada',
+  'bengali',
+  'marathi',
+  'gujarati',
+  'bhojpuri',
+  'rajasthani',
+  'haryanvi',
+  'odia',
+  'assamese',
+  'urdu',
+  'sanskrit',
+  'konkani',
+  'maithili',
+  'sindhi',
+  'nepali',
+  'instrumental',
+]);
+
+const INDIAN_SCRIPT_RE = /[\u0900-\u0DFF]/;
+const INDIAN_KEYWORD_RE =
+  /\b(hindi|punjabi|bollywood|tamil|telugu|malayalam|kannada|bengali|marathi|gujarati|bhojpuri|haryanvi|bhangra|bhajan|aarti|chalisa|mantra|kirtan|dhun|neem\s*karoli|sita\s*ram|ram\s*ram|hanuman|krishna|shiv\s*tandav|qawwali|ghazal|naat|indian|arijit|shreya\s*ghoshal|neha\s*kakkar|yo\s*yo\s*honey|diljit|sidhu\s*moose|badshah|ap\s*dhillon|lata\s*mangeshkar|kishore\s*kumar|pritam|rahman)\b/i;
+
+const MATCH_STOP_WORDS = new Set([
+  'the',
+  'and',
+  'feat',
+  'ft',
+  'with',
+  'de',
+  'la',
+  'el',
+  'del',
+  'los',
+  'las',
+  'en',
+  'con',
+  'por',
+  'para',
+  'un',
+  'una',
+  'official',
+  'oficial',
+  'video',
+  'audio',
+  'music',
+  'lyric',
+  'lyrics',
+  'letra',
+  'hd',
+  '4k',
+  'visualizer',
+  'topic',
+  'vevo',
+  'youtube',
+  'remix',
+  'version',
+  'live',
+  'vivo',
+]);
+
+export function normalizeSearchText(s: string): string {
+  return (s || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9\u0900-\u0DFF]+/g, ' ')
+    .trim();
+}
+
+export function queryAllowsIndian(query?: string): boolean {
+  const q = query || '';
+  return INDIAN_SCRIPT_RE.test(q) || INDIAN_KEYWORD_RE.test(q);
+}
+
+export function isIndianNoise(text: string, language?: string, query?: string): boolean {
+  if (queryAllowsIndian(query)) return false;
+  const lang = (language || '').trim().toLowerCase();
+  if (lang && INDIAN_LANGUAGES.has(lang)) return true;
+  if (INDIAN_SCRIPT_RE.test(text || '')) return true;
+  if (INDIAN_KEYWORD_RE.test(text || '')) return true;
+  return false;
+}
+
+export function containsWholePhrase(haystack: string, phrase: string): boolean {
+  const h = normalizeSearchText(haystack);
+  const p = normalizeSearchText(phrase);
+  if (!h || !p) return false;
+  const escaped = p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(^|\\s)${escaped}(\\s|$)`).test(h);
+}
+
+export function tokenizeSearchText(s: string): string[] {
+  return normalizeSearchText(s)
+    .split(/\s+/)
+    .filter((w) => w.length >= 2 && !MATCH_STOP_WORDS.has(w));
+}
 
 export function isNonOriginalTrack(title: string, query?: string): boolean {
-  const t = (title || '').toLowerCase();
-  const q = (query || '').toLowerCase();
+  const t = (title || '').normalize('NFKC').toLowerCase();
+  const q = (query || '').normalize('NFKC').toLowerCase();
   const match = NON_ORIGINAL_NOISE_RE.exec(t);
   if (!match) return false;
   // Allow only if the user explicitly searched that keyword
@@ -37,17 +140,116 @@ export function isNonOriginalTrack(title: string, query?: string): boolean {
 }
 
 /**
- * Strictly excludes any 30-second preview, short clip (<= 35s), or non-original junk track.
+ * Strictly excludes any 30-second preview, short clip (<= 35s), Indian noise (unless searched), or non-original junk track.
  */
 export function isStrictFullOriginal(
-  item: { duration?: number; isFullTrack?: boolean; audioStreamUrl?: string; videoStreamUrl?: string; title?: string },
+  item: {
+    duration?: number;
+    isFullTrack?: boolean;
+    audioStreamUrl?: string;
+    videoStreamUrl?: string;
+    title?: string;
+    artist?: string;
+    album?: string;
+    language?: string;
+  },
   query?: string
 ): boolean {
   if (item.isFullTrack === false) return false;
   if (isPreviewUrl(item.audioStreamUrl) || isPreviewUrl(item.videoStreamUrl)) return false;
   if (item.duration && item.duration > 0 && item.duration <= 35) return false;
   if (item.title && isNonOriginalTrack(item.title, query)) return false;
+  if (isIndianNoise(`${item.title || ''} ${item.artist || ''} ${item.album || ''}`, item.language, query)) {
+    return false;
+  }
   return true;
+}
+
+/**
+ * Computes how accurately a search result matches a user's search query.
+ */
+export function scoreSearchRelevance(item: MultiSourceResult, query: string): number {
+  const qNorm = normalizeSearchText(query);
+  const tNorm = normalizeSearchText(item.title);
+  const aNorm = normalizeSearchText(item.artist);
+  const combined = `${tNorm} ${aNorm}`.trim();
+  if (!qNorm || !combined) return -100;
+
+  const qTokens = tokenizeSearchText(query);
+  const titleWords = new Set(tNorm.split(/\s+/).filter(Boolean));
+  const artistWords = new Set(aNorm.split(/\s+/).filter(Boolean));
+
+  let matched = 0;
+  let exactWordHits = 0;
+  for (const tok of qTokens) {
+    if (titleWords.has(tok) || artistWords.has(tok)) {
+      matched += 1;
+      exactWordHits += 1;
+    } else if (tok.length >= 4 && combined.includes(tok)) {
+      matched += 0.6;
+    }
+  }
+
+  const coverage = qTokens.length > 0 ? matched / qTokens.length : 0;
+  const fullPhraseInArtist = containsWholePhrase(item.artist, query);
+  const fullPhraseInTitle = containsWholePhrase(item.title, query);
+  const fullPhraseCombined = containsWholePhrase(combined, query);
+
+  // Reject results that don't match the query well enough
+  if (qTokens.length >= 2 && exactWordHits === 0) return -150;
+  if (qTokens.length >= 2 && coverage < 0.6 && !fullPhraseCombined) return -120;
+  if (qTokens.length === 1 && exactWordHits === 0 && !fullPhraseCombined) return -120;
+
+  let score = coverage * 120;
+  if (fullPhraseInArtist) score += 85;
+  if (fullPhraseInTitle) score += 70;
+  else if (fullPhraseCombined) score += 50;
+  if (aNorm === qNorm || tNorm === qNorm) score += 60;
+
+  // Prefer verified full tracks without blindly forcing JioSaavn above an exact YouTube match
+  if (item.sourceApp === 'YouTube') score += 32;
+  if (item.sourceApp === 'Estudio 320k') score += fullPhraseInArtist || (fullPhraseInTitle && coverage >= 0.99) ? 38 : 10;
+  if (item.sourceApp === 'Audius') score += 12;
+  if (item.sourceApp === 'Internet Archive') score += 8;
+
+  // Mild penalty for DJ/sped/cover titles if not requested
+  if (/\b(cover|sped up|slowed|karaoke|instrumental|type beat|remix dj|parody|1 hour|1 hora)\b/i.test(tNorm) &&
+      !/\b(cover|sped up|slowed|karaoke|instrumental|type beat|remix|parody)\b/i.test(qNorm)) {
+    score -= 90;
+  }
+  return score;
+}
+
+/**
+ * Checks whether a JioSaavn result genuinely belongs to the query (blocks "Karol" -> "Neem Karoli Baba",
+ * "Bad Bunny" -> Punjabi "Bad Bunny" by Arbaz, etc.).
+ */
+function isReliableStudioMatch(
+  item: { title: string; artist: string; album?: string; language?: string },
+  query: string
+): boolean {
+  if (isIndianNoise(`${item.title} ${item.artist} ${item.album || ''}`, item.language, query)) {
+    return false;
+  }
+  if (isNonOriginalTrack(item.title, query)) return false;
+  const qNorm = normalizeSearchText(query);
+  if (!qNorm) return false;
+  const qTokens = tokenizeSearchText(query);
+  const fullArtistMatch = containsWholePhrase(item.artist, query);
+  const fullTitleMatch = containsWholePhrase(item.title, query);
+  if (fullArtistMatch) return true;
+
+  const combined = `${normalizeSearchText(item.title)} ${normalizeSearchText(item.artist)}`;
+  const combinedWords = new Set(combined.split(/\s+/).filter(Boolean));
+  if (qTokens.length >= 2) {
+    // Require ALL meaningful query tokens to appear as whole words (prevents partial homonym noise!)
+    const hits = qTokens.filter((tok) => combinedWords.has(tok)).length;
+    if (hits < qTokens.length) return false;
+    // Also reject when the song is literally titled the artist name by a random unknown artist
+    if (normalizeSearchText(item.title) === qNorm && !fullArtistMatch) return false;
+    return true;
+  }
+  return fullTitleMatch && !/\b(cover|remix dj|type beat)\b/i.test(item.title);
 }
 
 let backendAvailableCache: boolean | null = null;
@@ -123,19 +325,26 @@ async function searchStudioFullClient(q: string): Promise<MultiSourceResult[]> {
     duration: number,
     coverUrl: string,
     audioUrl: string,
-    pageUrl?: string
+    pageUrl?: string,
+    language?: string
   ) => {
     if (!audioUrl) return;
-    const key = `${title.toLowerCase()}-${artist.toLowerCase()}`;
+    const cleanTitle = decodeHtmlEntities(title);
+    const cleanArtist = decodeHtmlEntities(artist);
+    const cleanAlbum = decodeHtmlEntities(album || 'Estudio 320 kbps');
+    if (!isReliableStudioMatch({ title: cleanTitle, artist: cleanArtist, album: cleanAlbum, language }, q)) {
+      return;
+    }
+    const key = `${cleanTitle.toLowerCase()}-${cleanArtist.toLowerCase()}`;
     if (seen.has(key)) return;
     seen.add(key);
     results.push({
       id: `studio-${id}`,
       sourceApp: 'Estudio 320k',
-      versionLabel: album ? `Álbum · ${album}` : 'Versión Original Completa',
-      title: decodeHtmlEntities(title),
-      artist: decodeHtmlEntities(artist),
-      album: decodeHtmlEntities(album || 'Estudio 320 kbps'),
+      versionLabel: album ? `Álbum · ${cleanAlbum}` : 'Versión Original Completa',
+      title: cleanTitle,
+      artist: cleanArtist,
+      album: cleanAlbum,
       duration: Number(duration) || 0,
       coverUrl,
       hasVideo: false,
@@ -164,6 +373,7 @@ async function searchStudioFullClient(q: string): Promise<MultiSourceResult[]> {
               name?: string;
               duration?: string | number;
               primaryArtists?: string;
+              language?: string;
               album?: { name?: string };
               image?: Array<{ link?: string; url?: string }>;
               downloadUrl?: Array<{ link?: string; url?: string }>;
@@ -184,7 +394,8 @@ async function searchStudioFullClient(q: string): Promise<MultiSourceResult[]> {
             Number(s.duration) || 0,
             bestCover,
             bestAudio,
-            s.url
+            s.url,
+            s.language
           );
         }
       } catch {
@@ -206,6 +417,7 @@ async function searchStudioFullClient(q: string): Promise<MultiSourceResult[]> {
               id: string;
               name?: string;
               duration?: string | number;
+              language?: string;
               artists?: { primary?: Array<{ name?: string }> };
               album?: { name?: string };
               image?: Array<{ url?: string; link?: string }>;
@@ -228,7 +440,8 @@ async function searchStudioFullClient(q: string): Promise<MultiSourceResult[]> {
             Number(s.duration) || 0,
             bestCover,
             bestAudio,
-            s.url
+            s.url,
+            s.language
           );
         }
       } catch {
@@ -531,17 +744,14 @@ export async function searchMusicMultiSource(
   // Never include 30-second Apple Music / Deezer preview clips in search results!
 
   const batches = await Promise.all(tasks);
-  const combined = batches
+  const scored = batches
     .flat()
-    .filter((item) => isStrictFullOriginal(item, clean));
-  combined.sort((a, b) => {
-    if (a.sourceApp === 'Estudio 320k' && b.sourceApp !== 'Estudio 320k') return -1;
-    if (b.sourceApp === 'Estudio 320k' && a.sourceApp !== 'Estudio 320k') return 1;
-    if (a.sourceApp === 'YouTube' && b.sourceApp !== 'YouTube') return -1;
-    if (b.sourceApp === 'YouTube' && a.sourceApp !== 'YouTube') return 1;
-    return 0;
-  });
-  return combined;
+    .filter((item) => isStrictFullOriginal(item, clean))
+    .map((item) => ({ item, score: scoreSearchRelevance(item, clean) }))
+    .filter(({ score }) => score > -100);
+
+  scored.sort((a, b) => b.score - a.score);
+  return scored.map((entry) => entry.item);
 }
 
 export interface FullMediaResolution {
@@ -565,9 +775,10 @@ function getPrimaryArtist(artist: string): string {
 
 function cleanTrackQuery(title: string, artist: string): string {
   const cleanedTitle = (title || '')
-    .replace(/\((official|video|audio|lyrics?|hd|4k|en vivo|live|remastered|feat\.?[^)]*|ft\.?[^)]*)[^)]*\)/gi, '')
-    .replace(/\[(official|video|audio|lyrics?|hd|4k|feat\.?[^\]]*|ft\.?[^\]]*)[^\]]*\]/gi, '')
-    .replace(/[-|&]+/g, ' ')
+    .replace(/\|.*$/, '')
+    .replace(/\((official|video|audio|lyrics?|letra|hd|4k|en vivo|live|remastered|visualizer|feat\.?[^)]*|ft\.?[^)]*)[^)]*\)/gi, '')
+    .replace(/\[(official|video|audio|lyrics?|letra|hd|4k|visualizer|feat\.?[^\]]*|ft\.?[^\]]*)[^\]]*\]/gi, '')
+    .replace(/[-–—|&]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
   const primaryArtist = getPrimaryArtist(artist);
@@ -577,26 +788,91 @@ function cleanTrackQuery(title: string, artist: string): string {
   return cleanedTitle || primaryArtist;
 }
 
+function extractCoreTitleFromYoutube(rawTitle: string): string {
+  return (rawTitle || '')
+    .replace(/\((official|video|audio|lyrics?|letra|hd|4k|en vivo|live|remastered|visualizer|mv|feat\.?[^)]*|ft\.?[^)]*)[^)]*\)/gi, '')
+    .replace(/\[(official|video|audio|lyrics?|letra|hd|4k|visualizer|mv|feat\.?[^\]]*|ft\.?[^\]]*)[^\]]*\]/gi, '')
+    .replace(/\|.*$/, '')
+    .trim();
+}
+
+export function isAccurateSongMatch(
+  item: MultiSourceResult,
+  targetTitle: string,
+  targetArtist: string,
+  expectedDuration?: number
+): boolean {
+  const cleanedTarget = extractCoreTitleFromYoutube(targetTitle);
+  const targetQuery = `${cleanedTarget} ${targetArtist}`.trim();
+  if (isIndianNoise(`${item.title} ${item.artist} ${item.album || ''}`, undefined, targetQuery)) {
+    return false;
+  }
+
+  // If YouTube title is "Artist - Song", split so we match the song title words against candidate title
+  let effectiveTitle = cleanedTarget;
+  let effectiveArtist = getPrimaryArtist(targetArtist);
+  const dashSplit = cleanedTarget.split(/\s+[-–—]\s+/);
+  if (dashSplit.length >= 2) {
+    const left = dashSplit[0].trim();
+    const right = dashSplit.slice(1).join(' ').trim();
+    const leftNorm = normalizeSearchText(left);
+    const artistNorm = normalizeSearchText(effectiveArtist);
+    if (artistNorm && (leftNorm.includes(artistNorm) || artistNorm.includes(leftNorm))) {
+      effectiveTitle = right;
+    } else if (artistNorm && normalizeSearchText(right).includes(artistNorm)) {
+      effectiveTitle = left;
+    } else {
+      effectiveTitle = right;
+      if (!effectiveArtist) effectiveArtist = left;
+    }
+  }
+
+  const titleTokens = tokenizeSearchText(effectiveTitle);
+  const artistTokens = tokenizeSearchText(effectiveArtist);
+  const candTitleNorm = normalizeSearchText(item.title);
+  const candArtistNorm = normalizeSearchText(item.artist);
+  const candAll = `${candTitleNorm} ${candArtistNorm}`;
+  const candTitleWords = new Set(candTitleNorm.split(/\s+/).filter(Boolean));
+  const candAllWords = new Set(candAll.split(/\s+/).filter(Boolean));
+
+  // Require matching title tokens inside the candidate TITLE (not just artist!)
+  if (titleTokens.length === 0) return false;
+  const titleHits = titleTokens.filter((w) => candTitleWords.has(w) || (w.length >= 5 && candTitleNorm.includes(w))).length;
+  const titleCoverage = titleHits / titleTokens.length;
+  if (titleTokens.length === 1 && titleHits === 0) return false;
+  if (titleTokens.length === 2 && titleHits < 2) return false;
+  if (titleTokens.length >= 3 && titleCoverage < 0.7) return false;
+
+  // Require artist match when artist is meaningful (not generic "YouTube" / "7clouds")
+  const genericArtist = /^(youtube|music|official|topic|vevo|7clouds|lyrics?)$/i.test(effectiveArtist);
+  if (artistTokens.length > 0 && !genericArtist) {
+    const artistHits = artistTokens.filter((w) => candAllWords.has(w) || (w.length >= 4 && candAll.includes(w))).length;
+    const exactFullTitle = candTitleNorm === normalizeSearchText(effectiveTitle);
+    if (artistHits === 0 && !exactFullTitle) return false;
+  }
+
+  // Reject wildly different lengths (e.g., 3-minute song vs 10-minute mix)
+  if (expectedDuration && expectedDuration > 60 && item.duration > 35) {
+    if (Math.abs(item.duration - expectedDuration) > 65) return false;
+  }
+
+  // Reject covers/karaoke/type beats unless explicitly in target title
+  if (isNonOriginalTrack(item.title, targetTitle)) return false;
+
+  return true;
+}
+
 function countWordMatches(item: MultiSourceResult, targetTitle: string, targetArtist: string): number {
-  const hay = `${item.title} ${item.artist}`
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .toLowerCase();
-  const normalizeWords = (s: string) =>
-    s
-      .normalize('NFD')
-      .replace(/[\u0300-\u036f]/g, '')
-      .toLowerCase()
-      .split(/[^a-z0-9]+/)
-      .filter((w) => w.length >= 2 && !['the', 'and', 'feat', 'ft', 'de', 'la', 'el', 'official', 'video', 'audio', 'music'].includes(w));
-  const titleWords = normalizeWords(targetTitle);
-  const artistWords = normalizeWords(targetArtist);
+  const hay = normalizeSearchText(`${item.title} ${item.artist}`);
+  const hayWords = new Set(hay.split(/\s+/).filter(Boolean));
+  const titleWords = tokenizeSearchText(extractCoreTitleFromYoutube(targetTitle));
+  const artistWords = tokenizeSearchText(targetArtist);
   let matches = 0;
   for (const w of titleWords) {
-    if (hay.includes(w)) matches += 2;
+    if (hayWords.has(w)) matches += 2;
   }
   for (const w of artistWords) {
-    if (hay.includes(w)) matches += 1;
+    if (hayWords.has(w)) matches += 1;
   }
   return matches;
 }
@@ -607,29 +883,27 @@ function scoreCandidate(
   targetArtist: string,
   expectedDuration?: number
 ): number {
-  const matchWeight = countWordMatches(item, targetTitle, targetArtist);
-  // Strongly reject completely unrelated songs so they never hijack a download
-  if (matchWeight === 0) return -200;
+  if (!isAccurateSongMatch(item, targetTitle, targetArtist, expectedDuration)) return -250;
 
+  const matchWeight = countWordMatches(item, targetTitle, targetArtist);
   let score = matchWeight * 16;
   if (item.isFullTrack) score += 100;
   if (item.sourceApp === 'Estudio 320k') score += 35;
-  if (item.sourceApp === 'YouTube') score += 25;
+  if (item.sourceApp === 'YouTube') score += 30;
   if (item.sourceApp === 'Audius') score += 15;
   if (item.sourceApp === 'Internet Archive') score += 10;
 
   const tLower = item.title.toLowerCase();
-  // Strongly penalize short previews or wildly wrong lengths
   if (item.duration > 0 && item.duration <= 45) score -= 90;
   if (expectedDuration && expectedDuration > 60 && item.duration > 0) {
     const diff = Math.abs(item.duration - expectedDuration);
-    if (diff <= 10) score += 35;
-    else if (diff <= 30) score += 18;
-    else if (diff > 180) score -= 25;
+    if (diff <= 10) score += 45;
+    else if (diff <= 30) score += 22;
+    else if (diff > 60) score -= 40;
   }
   if (/cover|karaoke|tutorial|reaction|parody|1 hour|loop/i.test(tLower)) {
     if (!/cover|karaoke|tutorial|reaction|parody|1 hour|loop/i.test(targetTitle)) {
-      score -= 40;
+      score -= 80;
     }
   }
   return score;
@@ -695,7 +969,62 @@ export async function resolveYoutubeSmart(
         }
       }
     } catch {
-      // Fall through to client-side full-track search
+      // Fall through to Piped streams & full-track search
+    }
+  }
+
+  // 2.5. Direct public Piped /streams/<videoId> extractor (works in browser & APK with CORS *)
+  if (videoId) {
+    const pipedMirrors = [
+      'https://api.piped.private.coffee',
+      'https://pipedapi.kavin.rocks',
+      'https://pipedapi.reallyaweso.me',
+    ];
+    for (const base of pipedMirrors) {
+      try {
+        const resp = await fetchWithTimeout(
+          `${base}/streams/${encodeURIComponent(videoId)}`,
+          { credentials: 'omit' },
+          5500
+        );
+        if (!resp.ok) continue;
+        const data = (await resp.json()) as {
+          duration?: number;
+          hls?: string;
+          audioStreams?: Array<{ url?: string; mimeType?: string; bitrate?: number }>;
+          videoStreams?: Array<{ url?: string; mimeType?: string; quality?: string; videoOnly?: boolean }>;
+        };
+        const audioStreams = (data.audioStreams || []).filter((s) => s && s.url && /^https?:\/\//i.test(s.url));
+        audioStreams.sort((a, b) => {
+          const aMp4 = (a.mimeType || '').includes('mp4') ? 50000 : 0;
+          const bMp4 = (b.mimeType || '').includes('mp4') ? 50000 : 0;
+          return (b.bitrate || 0) + bMp4 - ((a.bitrate || 0) + aMp4);
+        });
+        const muxedVideos = (data.videoStreams || []).filter(
+          (v) => v && v.url && /^https?:\/\//i.test(v.url) && !v.videoOnly && (v.mimeType || '').includes('mp4')
+        );
+        muxedVideos.sort((a, b) => {
+          const ah = parseInt(String(a.quality || '').replace(/\D+/g, ''), 10) || 0;
+          const bh = parseInt(String(b.quality || '').replace(/\D+/g, ''), 10) || 0;
+          return bh - ah;
+        });
+        const hlsUrl = data.hls && /^https?:\/\//i.test(data.hls) ? data.hls : null;
+        const videoUrl = muxedVideos[0]?.url || hlsUrl || null;
+        const audioUrl = audioStreams[0]?.url || videoUrl || null;
+        if (audioUrl || videoUrl) {
+          return {
+            directYoutube: true,
+            audioUrl,
+            videoUrl,
+            isFullTrack: true,
+            duration: data.duration && data.duration > 0 ? data.duration : undefined,
+            resolvedSource: 'YouTube Directo',
+            alternatives: [],
+          };
+        }
+      } catch {
+        continue;
+      }
     }
   }
 
@@ -735,7 +1064,8 @@ export async function resolveYoutubeSmart(
     });
   }
 
-  // Score best full original tracks first
+  // Filter strictly to ACCURATE matches of the requested song (never return a different song!)
+  fullTracks = fullTracks.filter((item) => isAccurateSongMatch(item, title, artist));
   fullTracks.sort((a, b) => scoreCandidate(b, title, artist) - scoreCandidate(a, title, artist));
 
   const alternatives = fullTracks.slice(0, 12);
@@ -760,6 +1090,7 @@ export async function resolveFullMediaForTrack(opts: {
   mode: 'audio' | 'video';
   expectedDuration?: number;
   excludeUrls?: string[];
+  allowAnyFallback?: boolean;
 }): Promise<{
   url: string;
   userAgent?: string;
@@ -768,7 +1099,7 @@ export async function resolveFullMediaForTrack(opts: {
   duration?: number;
   alternatives: MultiSourceResult[];
 }> {
-  const { youtubeId, title, artist, sourceUrl, mode, expectedDuration, excludeUrls = [] } = opts;
+  const { youtubeId, title, artist, sourceUrl, mode, expectedDuration, excludeUrls = [], allowAnyFallback = false } = opts;
 
   const unwrapProxy = (u?: string | null) => {
     if (!u) return '';
@@ -808,13 +1139,14 @@ export async function resolveFullMediaForTrack(opts: {
         alternatives: [],
       };
     }
-    // Check if alternatives contain a direct full-length track not previously excluded
+    // Check if alternatives contain an ACCURATE direct full-length match not previously excluded
     const directFull = ytRes.alternatives.find((a) => {
       const candidateUrl = mode === 'video' ? a.videoStreamUrl || a.audioStreamUrl : a.audioStreamUrl;
       return (
         a.isFullTrack &&
         Boolean(candidateUrl) &&
         !isExcluded(candidateUrl) &&
+        isAccurateSongMatch(a, title, artist, expectedDuration) &&
         (mode !== 'video' || a.hasVideo || Boolean(a.audioStreamUrl))
       );
     });
@@ -827,8 +1159,10 @@ export async function resolveFullMediaForTrack(opts: {
         alternatives: ytRes.alternatives,
       };
     }
-    // Try resolving the top alternative YouTube videoId if different
-    const altYt = ytRes.alternatives.find((a) => a.youtubeId && a.youtubeId !== youtubeId);
+    // Try resolving the top ACCURATE alternative YouTube videoId if different
+    const altYt = ytRes.alternatives.find(
+      (a) => a.youtubeId && a.youtubeId !== youtubeId && isAccurateSongMatch(a, title, artist, expectedDuration)
+    );
     if (altYt?.youtubeId) {
       const altDirect = await nativeResolveYoutube(altYt.youtubeId);
       const picked = mode === 'video' ? altDirect?.videoUrl || altDirect?.audioUrl : altDirect?.audioUrl || altDirect?.videoUrl;
@@ -853,17 +1187,17 @@ export async function resolveFullMediaForTrack(opts: {
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ title, artist, mode, expectedDuration, youtubeId }),
+          body: JSON.stringify({ title, artist, mode, expectedDuration, youtubeId, excludeUrls }),
         },
         14000
       );
       if (resp.ok) {
         const data = await resp.json();
-        if (data?.url && data?.isFullTrack && !isExcluded(data.url)) {
+        if (data?.url && (data?.isFullTrack || allowAnyFallback) && !isExcluded(data.url)) {
           return {
             url: data.url,
             userAgent: data.userAgent,
-            isFullTrack: true,
+            isFullTrack: Boolean(data.isFullTrack),
             resolvedSource: data.resolvedSource,
             duration: data.duration,
             alternatives: Array.isArray(data.alternatives) ? data.alternatives : [],
@@ -927,9 +1261,11 @@ export async function resolveFullMediaForTrack(opts: {
     }
   }
 
+  // Strictly keep only ACCURATE matches of the requested song so a wrong song can NEVER be downloaded!
+  pool = pool.filter((item) => isAccurateSongMatch(item, title, artist, expectedDuration));
   pool.sort((a, b) => scoreCandidate(b, title, artist, expectedDuration) - scoreCandidate(a, title, artist, expectedDuration));
 
-  // If video requested, try YouTube video candidates first so user gets FULL video (not just audio!)
+  // If video requested, try matching YouTube video candidates first so user gets FULL video (not just audio!)
   if (mode === 'video') {
     for (const candidate of pool.filter((c) => c.hasVideo && c.isFullTrack).slice(0, 4)) {
       if (candidate.videoStreamUrl && !isPreviewUrl(candidate.videoStreamUrl) && !isExcluded(candidate.videoStreamUrl)) {
@@ -963,11 +1299,9 @@ export async function resolveFullMediaForTrack(opts: {
       c.isFullTrack &&
       c.audioStreamUrl &&
       !isPreviewUrl(c.audioStreamUrl) &&
-      !isExcluded(c.audioStreamUrl) &&
-      countWordMatches(c, title, artist) >= 2
+      !isExcluded(c.audioStreamUrl)
   );
   if (directAudioCandidates.length > 0) {
-    // Prefer saavncdn.com over slower/non-CORS third-party hosts when scores are comparable
     const preferred =
       directAudioCandidates.find((c) => /saavncdn\.com/i.test(c.audioStreamUrl || '')) ||
       directAudioCandidates[0];
@@ -980,8 +1314,8 @@ export async function resolveFullMediaForTrack(opts: {
     };
   }
 
-  // Next, try resolving top 4 relevant YouTube matches natively on the phone!
-  for (const ytCand of pool.filter((c) => c.youtubeId && countWordMatches(c, title, artist) > 0).slice(0, 4)) {
+  // Next, try resolving top 5 ACCURATE YouTube matches natively on the phone!
+  for (const ytCand of pool.filter((c) => c.youtubeId).slice(0, 5)) {
     const res = await nativeResolveYoutube(ytCand.youtubeId!);
     const picked = mode === 'video' ? res?.videoUrl || res?.audioUrl : res?.audioUrl || res?.videoUrl;
     if (picked && !isExcluded(picked)) {
@@ -996,45 +1330,18 @@ export async function resolveFullMediaForTrack(opts: {
     }
   }
 
-  // If no exact word match existed on direct audio, fall back to any full track match before giving up
-  const anyFull =
-    pool.find(
-      (c) =>
-        c.isFullTrack &&
-        c.audioStreamUrl &&
-        !isPreviewUrl(c.audioStreamUrl) &&
-        !isExcluded(c.audioStreamUrl) &&
-        /saavncdn\.com/i.test(c.audioStreamUrl || '') &&
-        countWordMatches(c, title, artist) > 0
-    ) ||
-    pool.find(
-      (c) =>
-        c.isFullTrack &&
-        c.audioStreamUrl &&
-        !isPreviewUrl(c.audioStreamUrl) &&
-        !isExcluded(c.audioStreamUrl) &&
-        countWordMatches(c, title, artist) > 0
-    );
-  if (anyFull?.audioStreamUrl) {
-    return {
-      url: anyFull.audioStreamUrl,
-      isFullTrack: true,
-      resolvedSource: anyFull.sourceApp,
-      duration: anyFull.duration,
-      alternatives: pool.slice(0, 10),
-    };
-  }
-
-  // Strictly never return a 30-second preview URL or a previously failing URL!
+  // Last resort: only the original URL if provided and not excluded (NEVER swap for an unrelated song!)
   const safeOriginal =
-    sourceUrl && !isPreviewUrl(sourceUrl) && !isExcluded(sourceUrl) && (!expectedDuration || expectedDuration > 35)
+    sourceUrl &&
+    !isExcluded(sourceUrl) &&
+    (allowAnyFallback || (!isPreviewUrl(sourceUrl) && (!expectedDuration || expectedDuration > 35)))
       ? sourceUrl
       : '';
   return {
     url: safeOriginal,
-    isFullTrack: Boolean(safeOriginal),
+    isFullTrack: Boolean(safeOriginal && !isPreviewUrl(safeOriginal)),
     resolvedSource: undefined,
-    alternatives: pool.filter((item) => isStrictFullOriginal(item, fullQuery)).slice(0, 10),
+    alternatives: pool.slice(0, 10),
   };
 }
 

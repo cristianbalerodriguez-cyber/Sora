@@ -171,6 +171,7 @@ export interface AppSettings {
   avatarLetter: string;
   profileName: string;
   playButtonSkinId: string;
+  visualizerBarSkinId: string;
 }
 
 export interface NotificationItem {

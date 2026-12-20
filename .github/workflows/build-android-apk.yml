@@ -1371,6 +1371,18 @@ jobs:
               }
 
               private HttpURLConnection openFollowingRedirects(String initialUrl, int maxHops, String preferredUa, long rangeStart, long rangeEnd) throws Exception {
+                  try {
+                      return openFollowingRedirectsWithHeaders(initialUrl, maxHops, preferredUa, rangeStart, rangeEnd, false);
+                  } catch (Exception firstErr) {
+                      String msg = firstErr.getMessage() != null ? firstErr.getMessage() : "";
+                      if (msg.contains("HTTP 403") || msg.contains("HTTP 400") || msg.contains("HTTP 406")) {
+                          return openFollowingRedirectsWithHeaders(initialUrl, maxHops, "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36", rangeStart, rangeEnd, true);
+                      }
+                      throw firstErr;
+                  }
+              }
+
+              private HttpURLConnection openFollowingRedirectsWithHeaders(String initialUrl, int maxHops, String preferredUa, long rangeStart, long rangeEnd, boolean minimalHeaders) throws Exception {
                   String current = initialUrl;
                   for (int hop = 0; hop < maxHops; hop++) {
                       HttpURLConnection conn = (HttpURLConnection) new URL(current).openConnection();
@@ -1380,9 +1392,11 @@ jobs:
                       conn.setReadTimeout(45000);
                       conn.setRequestProperty("User-Agent", pickUserAgent(current, preferredUa));
                       conn.setRequestProperty("Accept", "*/*");
-                      conn.setRequestProperty("Accept-Encoding", "identity");
-                      conn.setRequestProperty("Cache-Control", "no-cache");
-                      conn.setRequestProperty("Pragma", "no-cache");
+                      if (!minimalHeaders) {
+                          conn.setRequestProperty("Accept-Encoding", "identity");
+                          conn.setRequestProperty("Cache-Control", "no-cache");
+                          conn.setRequestProperty("Pragma", "no-cache");
+                      }
                       // Zero cookies: ensure no tracking/bot cookies ever interfere with full media downloads
                       if (rangeStart >= 0) {
                           String rangeVal = rangeEnd >= rangeStart
@@ -1605,6 +1619,36 @@ jobs:
                                   }
                               }
                               if (!chunkDone) {
+                                  if (downloaded == 0) {
+                                      // Fallback: retry as a plain non-ranged stream if chunked Range was rejected
+                                      HttpURLConnection plainConn = null;
+                                      try {
+                                          plainConn = openFollowingRedirects(urlStr, 8, preferredUa, -1, -1);
+                                          long cl = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N
+                                              ? plainConn.getContentLengthLong()
+                                              : plainConn.getContentLength();
+                                          if (cl > 0) totalBytes = cl;
+                                          try (InputStream is = new BufferedInputStream(plainConn.getInputStream())) {
+                                              byte[] buf = new byte[65536];
+                                              int n;
+                                              while ((n = is.read(buf)) != -1) {
+                                                  if (canceled.get()) throw new Exception("CANCELED");
+                                                  out.write(buf, 0, n);
+                                                  downloaded += n;
+                                                  long now = System.currentTimeMillis();
+                                                  if (now - lastEmitMs >= 250) {
+                                                      lastEmitMs = now;
+                                                      double elapsed = Math.max(0.2, (now - startMs) / 1000.0);
+                                                      double pct = totalBytes > 0 ? Math.min(99, (downloaded * 100.0) / totalBytes) : 50;
+                                                      emitDownloadProgress(taskId, "downloading", downloaded, totalBytes, pct, downloaded / elapsed, null, displayPath, null);
+                                                  }
+                                              }
+                                          }
+                                      } finally {
+                                          if (plainConn != null) try { plainConn.disconnect(); } catch (Exception ignored) {}
+                                      }
+                                      break;
+                                  }
                                   if (lastErr != null) throw lastErr;
                                   break;
                               }
@@ -1968,40 +2012,471 @@ jobs:
                           call.resolve(ret);
                           return;
                       }
+                      // Fallback: public Piped stream API mirrors (direct MP4/M4A/HLS without YouTube cookies)
+                      String[] pipedBases = new String[] {
+                          "https://api.piped.private.coffee",
+                          "https://pipedapi.kavin.rocks",
+                          "https://pipedapi.reallyaweso.me"
+                      };
+                      for (String base : pipedBases) {
+                          try {
+                              JSONObject piped = queryPipedStreams(base, videoId);
+                              if (piped != null) {
+                                  String pAudio = piped.optString("audioUrl", "");
+                                  String pVideo = piped.optString("videoUrl", "");
+                                  if (!pAudio.isEmpty() || !pVideo.isEmpty()) {
+                                      JSObject ret = new JSObject();
+                                      ret.put("directYoutube", true);
+                                      if (!pAudio.isEmpty()) ret.put("audioUrl", pAudio);
+                                      if (!pVideo.isEmpty()) ret.put("videoUrl", pVideo);
+                                      ret.put("title", piped.optString("title", fallbackTitle));
+                                      ret.put("duration", piped.optInt("duration", fallbackDur));
+                                      ret.put("userAgent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36");
+                                      call.resolve(ret);
+                                      return;
+                                  }
+                              }
+                          } catch (Exception ignored) {}
+                      }
+                      // Fallback 3 (SnapTube-style): parse m.youtube.com watch page directly from phone's own IP
+                      try {
+                          JSONObject wp = extractYoutubeViaWatchPage(videoId);
+                          if (wp != null) {
+                              String wAudio = wp.optString("audioUrl", "");
+                              String wVideo = wp.optString("videoUrl", "");
+                              if (!wAudio.isEmpty() || !wVideo.isEmpty()) {
+                                  JSObject ret = new JSObject();
+                                  ret.put("directYoutube", true);
+                                  if (!wAudio.isEmpty()) ret.put("audioUrl", wAudio);
+                                  if (!wVideo.isEmpty()) ret.put("videoUrl", wVideo);
+                                  ret.put("title", wp.optString("title", fallbackTitle));
+                                  ret.put("duration", wp.optInt("duration", fallbackDur));
+                                  ret.put("userAgent", wp.optString("userAgent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"));
+                                  call.resolve(ret);
+                                  return;
+                              }
+                          }
+                      } catch (Exception ignored) {}
+
+                      // Fallback 4 (SnapTube-style WebView Engine): intercept live decrypted googlevideo.com streams from YouTube's own JS player
+                      try {
+                          JSONObject wv = extractYoutubeViaHiddenWebView(videoId);
+                          if (wv != null) {
+                              String wvAudio = wv.optString("audioUrl", "");
+                              String wvVideo = wv.optString("videoUrl", "");
+                              if (!wvAudio.isEmpty() || !wvVideo.isEmpty()) {
+                                  JSObject ret = new JSObject();
+                                  ret.put("directYoutube", true);
+                                  if (!wvAudio.isEmpty()) ret.put("audioUrl", wvAudio);
+                                  if (!wvVideo.isEmpty()) ret.put("videoUrl", wvVideo);
+                                  ret.put("title", wv.optString("title", fallbackTitle));
+                                  ret.put("duration", wv.optInt("duration", fallbackDur));
+                                  ret.put("userAgent", wv.optString("userAgent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"));
+                                  call.resolve(ret);
+                                  return;
+                              }
+                          }
+                      } catch (Exception ignored) {}
+
                       JSObject empty = new JSObject();
                       empty.put("directYoutube", false);
                       call.resolve(empty);
                   });
               }
 
+              private String stripRangeParams(String rawUrl) {
+                  if (rawUrl == null || rawUrl.isEmpty()) return "";
+                  String cleaned = rawUrl
+                      .replaceAll("[?&]range=[^&]*", "")
+                      .replaceAll("[?&]rn=[^&]*", "")
+                      .replaceAll("[?&]rbuf=[^&]*", "")
+                      .replaceAll("[?&]ump=[^&]*", "")
+                      .replaceAll("[?&]srfvp=[^&]*", "");
+                  if (!cleaned.contains("?") && cleaned.contains("&")) {
+                      int idx = cleaned.indexOf('&');
+                      cleaned = cleaned.substring(0, idx) + "?" + cleaned.substring(idx + 1);
+                  }
+                  return cleaned;
+              }
+
+              private JSONObject parseStreamingData(JSONObject json, String userAgent) {
+                  if (json == null) return null;
+                  JSONObject streaming = json.optJSONObject("streamingData");
+                  if (streaming == null) return null;
+                  String bestVideoUrl = "";
+                  int bestVideoHeight = 0;
+                  JSONArray formats = streaming.optJSONArray("formats");
+                  if (formats != null) {
+                      for (int idx = 0; idx < formats.length(); idx++) {
+                          JSONObject f = formats.optJSONObject(idx);
+                          if (f == null) continue;
+                          String u = f.optString("url", "");
+                          String mime = f.optString("mimeType", "");
+                          if (!u.isEmpty() && mime.contains("video/mp4")) {
+                              int h = f.optInt("height", 360);
+                              if (h >= bestVideoHeight) { bestVideoHeight = h; bestVideoUrl = u; }
+                          }
+                      }
+                  }
+                  String hlsManifest = streaming.optString("hlsManifestUrl", "");
+                  if (bestVideoUrl.isEmpty() && !hlsManifest.isEmpty()) bestVideoUrl = hlsManifest;
+                  String bestAudioUrl = "";
+                  int bestBitrate = 0;
+                  JSONArray adaptive = streaming.optJSONArray("adaptiveFormats");
+                  if (adaptive != null) {
+                      for (int idx = 0; idx < adaptive.length(); idx++) {
+                          JSONObject f = adaptive.optJSONObject(idx);
+                          if (f == null) continue;
+                          String u = f.optString("url", "");
+                          String mime = f.optString("mimeType", "");
+                          if (!u.isEmpty() && mime.startsWith("audio/")) {
+                              int br = f.optInt("bitrate", 0) + (mime.contains("mp4") ? 60000 : 0);
+                              if (br >= bestBitrate) { bestBitrate = br; bestAudioUrl = u; }
+                          }
+                      }
+                  }
+                  if (bestAudioUrl.isEmpty() && !bestVideoUrl.isEmpty()) bestAudioUrl = bestVideoUrl;
+                  if (bestAudioUrl.isEmpty() && bestVideoUrl.isEmpty()) return null;
+                  JSONObject vd = json.optJSONObject("videoDetails");
+                  try {
+                      JSONObject out = new JSONObject();
+                      out.put("audioUrl", bestAudioUrl);
+                      out.put("videoUrl", bestVideoUrl);
+                      out.put("title", vd != null ? vd.optString("title", "") : "");
+                      out.put("duration", vd != null ? vd.optInt("lengthSeconds", 0) : 0);
+                      out.put("userAgent", userAgent);
+                      return out;
+                  } catch (Exception e) {
+                      return null;
+                  }
+              }
+
+              private String extractJsonObjectAfterMarker(String html, String marker) {
+                  int idx = html.indexOf(marker);
+                  if (idx < 0) return null;
+                  int start = html.indexOf('{', idx + marker.length());
+                  if (start < 0) return null;
+                  int depth = 0;
+                  boolean inString = false;
+                  boolean escaped = false;
+                  for (int i = start; i < html.length(); i++) {
+                      char c = html.charAt(i);
+                      if (escaped) { escaped = false; continue; }
+                      if (c == '\\\\') { escaped = true; continue; }
+                      if (c == '"') { inString = !inString; continue; }
+                      if (inString) continue;
+                      if (c == '{') depth++;
+                      else if (c == '}') {
+                          depth--;
+                          if (depth == 0) return html.substring(start, i + 1);
+                      }
+                  }
+                  return null;
+              }
+
+              private JSONObject extractYoutubeViaWatchPage(String videoId) throws Exception {
+                  String ua = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36";
+                  URL url = new URL("https://m.youtube.com/watch?v=" + java.net.URLEncoder.encode(videoId, "UTF-8") + "&bpctr=9999999999&has_verified=1");
+                  HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+                  conn.setRequestMethod("GET");
+                  conn.setConnectTimeout(6000);
+                  conn.setReadTimeout(8500);
+                  conn.setRequestProperty("User-Agent", ua);
+                  conn.setRequestProperty("Accept-Language", "es-MX,es;q=0.9,en;q=0.8");
+                  conn.setRequestProperty("Cookie", "CONSENT=YES+cb.20210328-17-p0.en+FX+667");
+                  try {
+                      int code = conn.getResponseCode();
+                      if (code < 200 || code >= 300) return null;
+                      StringBuilder sb = new StringBuilder();
+                      try (InputStream is = conn.getInputStream();
+                           BufferedReader br = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8))) {
+                          String line;
+                          while ((line = br.readLine()) != null) sb.append(line).append('\\n');
+                      }
+                      String html = sb.toString();
+                      String rawJson = extractJsonObjectAfterMarker(html, "ytInitialPlayerResponse =");
+                      if (rawJson == null) rawJson = extractJsonObjectAfterMarker(html, "var ytInitialPlayerResponse =");
+                      if (rawJson == null) return null;
+                      return parseStreamingData(new JSONObject(rawJson), ua);
+                  } finally {
+                      try { conn.disconnect(); } catch (Exception ignored) {}
+                  }
+              }
+
+              private JSONObject extractYoutubeViaHiddenWebView(final String videoId) {
+                  if (getActivity() == null) return null;
+                  final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
+                  final java.util.concurrent.atomic.AtomicReference<String> audioRef = new java.util.concurrent.atomic.AtomicReference<>("");
+                  final java.util.concurrent.atomic.AtomicReference<String> videoRef = new java.util.concurrent.atomic.AtomicReference<>("");
+                  final java.util.concurrent.atomic.AtomicReference<String> uaRef = new java.util.concurrent.atomic.AtomicReference<>("");
+                  final java.util.concurrent.atomic.AtomicReference<android.webkit.WebView> wvHolder = new java.util.concurrent.atomic.AtomicReference<>(null);
+                  final android.os.Handler mainHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+                  final String watchUrl = "https://m.youtube.com/watch?v=" + videoId + "&autoplay=1&mute=1";
+
+                  mainHandler.post(() -> {
+                      try {
+                          android.webkit.WebView wv = new android.webkit.WebView(getContext());
+                          wvHolder.set(wv);
+                          android.webkit.WebSettings s = wv.getSettings();
+                          s.setJavaScriptEnabled(true);
+                          s.setDomStorageEnabled(true);
+                          s.setMediaPlaybackRequiresUserGesture(false);
+                          s.setBlockNetworkImage(true);
+                          s.setCacheMode(android.webkit.WebSettings.LOAD_DEFAULT);
+                          String ua = s.getUserAgentString();
+                          uaRef.set(ua != null ? ua : "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/131.0.0.0 Mobile Safari/537.36");
+                          try {
+                              android.webkit.CookieManager.getInstance().setAcceptCookie(true);
+                              android.webkit.CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true);
+                          } catch (Exception ignored) {}
+
+                          wv.setWebViewClient(new android.webkit.WebViewClient() {
+                              @Override
+                              public android.webkit.WebResourceResponse shouldInterceptRequest(android.webkit.WebView view, android.webkit.WebResourceRequest request) {
+                                  try {
+                                      String reqUrl = request != null && request.getUrl() != null ? request.getUrl().toString() : "";
+                                      if (reqUrl.contains("googlevideo.com/videoplayback")) {
+                                          String lower = reqUrl.toLowerCase();
+                                          String clean = stripRangeParams(reqUrl);
+                                          if (lower.contains("mime=audio") || lower.contains("mime%3daudio")) {
+                                              if (audioRef.get().isEmpty()) audioRef.set(clean);
+                                          } else if (lower.contains("mime=video") || lower.contains("mime%3dvideo")) {
+                                              if (videoRef.get().isEmpty() && !lower.contains("video/webm")) videoRef.set(clean);
+                                          }
+                                          if (!audioRef.get().isEmpty() && !videoRef.get().isEmpty()) {
+                                              latch.countDown();
+                                          }
+                                      }
+                                  } catch (Exception ignored) {}
+                                  return super.shouldInterceptRequest(view, request);
+                              }
+
+                              @Override
+                              public void onPageFinished(android.webkit.WebView view, String url) {
+                                  try {
+                                      view.evaluateJavascript(
+                                          "(function(){try{var v=document.querySelector('video');if(v){v.muted=true;v.play().catch(function(){});}var b=document.querySelector('.ytp-large-play-button');if(b)b.click();}catch(e){}})();",
+                                          null
+                                      );
+                                  } catch (Exception ignored) {}
+                              }
+                          });
+                          wv.loadUrl(watchUrl);
+                      } catch (Exception e) {
+                          latch.countDown();
+                      }
+                  });
+
+                  try {
+                      latch.await(9, java.util.concurrent.TimeUnit.SECONDS);
+                  } catch (InterruptedException ignored) {}
+
+                  mainHandler.post(() -> {
+                      android.webkit.WebView wv = wvHolder.getAndSet(null);
+                      if (wv != null) {
+                          try {
+                              wv.stopLoading();
+                              wv.loadUrl("about:blank");
+                              wv.destroy();
+                          } catch (Exception ignored) {}
+                      }
+                  });
+
+                  String a = audioRef.get();
+                  String v = videoRef.get();
+                  if (a.isEmpty() && !v.isEmpty()) a = v;
+                  if (a.isEmpty() && v.isEmpty()) return null;
+                  try {
+                      JSONObject out = new JSONObject();
+                      out.put("audioUrl", a);
+                      out.put("videoUrl", v);
+                      out.put("userAgent", uaRef.get());
+                      out.put("title", "");
+                      out.put("duration", 0);
+                      return out;
+                  } catch (Exception e) {
+                      return null;
+                  }
+              }
+
+              private JSONObject queryPipedStreams(String baseUrl, String videoId) throws Exception {
+                  URL url = new URL(baseUrl + "/streams/" + java.net.URLEncoder.encode(videoId, "UTF-8"));
+                  HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+                  conn.setRequestMethod("GET");
+                  conn.setConnectTimeout(5500);
+                  conn.setReadTimeout(7500);
+                  conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/131.0.0.0 Mobile Safari/537.36");
+                  conn.setRequestProperty("Accept", "application/json");
+                  try {
+                      int code = conn.getResponseCode();
+                      if (code < 200 || code >= 300) return null;
+                      StringBuilder sb = new StringBuilder();
+                      try (InputStream is = conn.getInputStream();
+                           BufferedReader br = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8))) {
+                          String line;
+                          while ((line = br.readLine()) != null) sb.append(line);
+                      }
+                      JSONObject json = new JSONObject(sb.toString());
+                      String bestAudio = "";
+                      int bestBr = 0;
+                      JSONArray audios = json.optJSONArray("audioStreams");
+                      if (audios != null) {
+                          for (int i = 0; i < audios.length(); i++) {
+                              JSONObject a = audios.optJSONObject(i);
+                              if (a == null) continue;
+                              String u = a.optString("url", "");
+                              String mime = a.optString("mimeType", "");
+                              if (!u.isEmpty() && u.startsWith("http")) {
+                                  int br = a.optInt("bitrate", 0) + (mime.contains("mp4") ? 50000 : 0);
+                                  if (br >= bestBr) { bestBr = br; bestAudio = u; }
+                              }
+                          }
+                      }
+                      String bestVideo = "";
+                      int bestH = 0;
+                      JSONArray videos = json.optJSONArray("videoStreams");
+                      if (videos != null) {
+                          for (int i = 0; i < videos.length(); i++) {
+                              JSONObject v = videos.optJSONObject(i);
+                              if (v == null) continue;
+                              if (v.optBoolean("videoOnly", false)) continue;
+                              String u = v.optString("url", "");
+                              String mime = v.optString("mimeType", "");
+                              if (!u.isEmpty() && u.startsWith("http") && mime.contains("mp4")) {
+                                  String q = v.optString("quality", "").replaceAll("[^0-9]", "");
+                                  int h = q.isEmpty() ? 360 : Integer.parseInt(q);
+                                  if (h >= bestH) { bestH = h; bestVideo = u; }
+                              }
+                          }
+                      }
+                      if (bestVideo.isEmpty()) {
+                          String hls = json.optString("hls", "");
+                          if (!hls.isEmpty() && hls.startsWith("http")) bestVideo = hls;
+                      }
+                      if (bestAudio.isEmpty() && !bestVideo.isEmpty()) bestAudio = bestVideo;
+                      if (bestAudio.isEmpty() && bestVideo.isEmpty()) return null;
+                      JSONObject out = new JSONObject();
+                      out.put("audioUrl", bestAudio);
+                      out.put("videoUrl", bestVideo);
+                      out.put("title", json.optString("title", ""));
+                      out.put("duration", json.optInt("duration", 0));
+                      return out;
+                  } finally {
+                      try { conn.disconnect(); } catch (Exception ignored) {}
+                  }
+              }
+
+              private volatile String cachedVisitorData = "";
+              private volatile long cachedVisitorDataTs = 0L;
+
+              private String fetchVisitorData() {
+                  long now = System.currentTimeMillis();
+                  if (!cachedVisitorData.isEmpty() && (now - cachedVisitorDataTs) < 1800000L) {
+                      return cachedVisitorData;
+                  }
+                  HttpURLConnection conn = null;
+                  try {
+                      URL url = new URL("https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false");
+                      conn = (HttpURLConnection) url.openConnection();
+                      conn.setRequestMethod("POST");
+                      conn.setConnectTimeout(4000);
+                      conn.setReadTimeout(5000);
+                      conn.setDoOutput(true);
+                      conn.setRequestProperty("Content-Type", "application/json");
+                      conn.setRequestProperty("Origin", "https://www.youtube.com");
+                      conn.setRequestProperty("Referer", "https://www.youtube.com/");
+                      conn.setRequestProperty("User-Agent", "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)");
+                      JSONObject client = new JSONObject();
+                      client.put("clientName", "IOS");
+                      client.put("clientVersion", "20.10.4");
+                      client.put("hl", "es");
+                      client.put("gl", "MX");
+                      JSONObject ctx = new JSONObject();
+                      ctx.put("client", client);
+                      JSONObject body = new JSONObject();
+                      body.put("context", ctx);
+                      try (OutputStream os = conn.getOutputStream()) {
+                          os.write(body.toString().getBytes(StandardCharsets.UTF_8));
+                      }
+                      int code = conn.getResponseCode();
+                      if (code >= 200 && code < 300) {
+                          StringBuilder sb = new StringBuilder();
+                          try (InputStream is = conn.getInputStream();
+                               BufferedReader br = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8))) {
+                              String line;
+                              while ((line = br.readLine()) != null) sb.append(line);
+                          }
+                          JSONObject json = new JSONObject(sb.toString());
+                          JSONObject rc = json.optJSONObject("responseContext");
+                          String vd = rc != null ? rc.optString("visitorData", "") : "";
+                          if (!vd.isEmpty()) {
+                              cachedVisitorData = vd;
+                              cachedVisitorDataTs = now;
+                              return vd;
+                          }
+                      }
+                  } catch (Exception ignored) {
+                  } finally {
+                      if (conn != null) try { conn.disconnect(); } catch (Exception ignored) {}
+                  }
+                  return cachedVisitorData;
+              }
+
               private JSONObject queryInnertubePlayer(String videoId, String clientName, String clientVersion, String userAgent, String xClientId, String osName, String osVersion) throws Exception {
+                  String visitorData = fetchVisitorData();
                   URL url = new URL("https://www.youtube.com/youtubei/v1/player?prettyPrint=false");
                   HttpURLConnection conn = (HttpURLConnection) url.openConnection();
                   conn.setRequestMethod("POST");
-                  conn.setConnectTimeout(9000);
-                  conn.setReadTimeout(12000);
+                  conn.setConnectTimeout(5500);
+                  conn.setReadTimeout(7500);
                   conn.setDoOutput(true);
                   conn.setRequestProperty("Content-Type", "application/json");
                   conn.setRequestProperty("User-Agent", userAgent);
+                  conn.setRequestProperty("Origin", "https://www.youtube.com");
+                  conn.setRequestProperty("Referer", "https://www.youtube.com/watch?v=" + videoId);
                   conn.setRequestProperty("X-YouTube-Client-Name", xClientId);
                   conn.setRequestProperty("X-YouTube-Client-Version", clientVersion);
+                  if (visitorData != null && !visitorData.isEmpty()) {
+                      conn.setRequestProperty("X-Goog-Visitor-Id", visitorData);
+                  }
 
                   JSONObject client = new JSONObject();
                   client.put("clientName", clientName);
                   client.put("clientVersion", clientVersion);
                   client.put("hl", "es");
                   client.put("gl", "MX");
+                  if (visitorData != null && !visitorData.isEmpty()) client.put("visitorData", visitorData);
                   if (osName != null && !osName.isEmpty()) client.put("osName", osName);
                   if (osVersion != null && !osVersion.isEmpty()) client.put("osVersion", osVersion);
-                  if ("ANDROID".equals(clientName) || "ANDROID_MUSIC".equals(clientName) || "ANDROID_VR".equals(clientName)) {
-                      client.put("androidSdkVersion", "ANDROID_VR".equals(clientName) ? 32 : 34);
+                  if ("IOS".equals(clientName)) {
+                      client.put("deviceMake", "Apple");
+                      client.put("deviceModel", "iPhone16,2");
+                  } else if ("ANDROID_VR".equals(clientName)) {
+                      client.put("deviceMake", "Oculus");
+                      client.put("deviceModel", "Quest 3");
+                      client.put("androidSdkVersion", 32);
+                  } else if ("ANDROID".equals(clientName) || "ANDROID_MUSIC".equals(clientName)) {
+                      client.put("deviceMake", "Google");
+                      client.put("deviceModel", "Pixel 8");
+                      client.put("androidSdkVersion", 34);
                   }
 
                   JSONObject ctx = new JSONObject();
                   ctx.put("client", client);
+                  if (clientName.contains("EMBEDDED")) {
+                      JSONObject tp = new JSONObject();
+                      tp.put("embedUrl", "https://www.youtube.com/embed/" + videoId);
+                      ctx.put("thirdParty", tp);
+                  }
+
+                  JSONObject cpc = new JSONObject();
+                  cpc.put("html5Preference", "HTML5_PREF_WANTS");
+                  JSONObject pCtx = new JSONObject();
+                  pCtx.put("contentPlaybackContext", cpc);
 
                   JSONObject body = new JSONObject();
                   body.put("context", ctx);
+                  body.put("playbackContext", pCtx);
                   body.put("videoId", videoId);
                   body.put("contentCheckOk", true);
                   body.put("racyCheckOk", true);
@@ -2234,6 +2709,8 @@ jobs:
                       if (getBridge() != null && getBridge().getWebView() != null) {
                           WebView webView = getBridge().getWebView();
                           webView.setBackgroundColor(0xFF121212);
+                          webView.setOverScrollMode(android.view.View.OVER_SCROLL_NEVER);
+                          webView.setLayerType(android.view.View.LAYER_TYPE_HARDWARE, null);
                           WebSettings settings = webView.getSettings();
                           settings.setJavaScriptEnabled(true);
                           settings.setDomStorageEnabled(true);
@@ -2246,6 +2723,11 @@ jobs:
                           settings.setCacheMode(WebSettings.LOAD_DEFAULT);
                           settings.setSupportMultipleWindows(false);
                           settings.setJavaScriptCanOpenWindowsAutomatically(false);
+                          try {
+                              if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                                  settings.setOffscreenPreRaster(true);
+                              }
+                          } catch (Throwable ignored) {}
                           if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
                               settings.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
                               CookieManager cm = CookieManager.getInstance();
@@ -2291,6 +2773,16 @@ jobs:
                       }
                   } catch (Exception ignored) {}
               }
+
+              @Override
+              public void onTrimMemory(int level) {
+                  super.onTrimMemory(level);
+                  try {
+                      if (level >= TRIM_MEMORY_MODERATE && getBridge() != null && getBridge().getWebView() != null) {
+                          getBridge().getWebView().clearCache(false);
+                      }
+                  } catch (Throwable ignored) {}
+              }
           }
           '''
           with open(os.path.join(pkg_dir, "MainActivity.java"), "w", encoding="utf-8") as f:
@@ -2306,11 +2798,13 @@ jobs:
               with open(vars_path, "w", encoding="utf-8") as f:
                   f.write(vg)
 
-          # 7. Patch android/app/build.gradle (androidx.media + universal ABI + v1/v2 signing + multiDex)
+          # 7. Patch android/app/build.gradle (v1.1.5 + androidx.media + universal ABI + v1/v2 signing + multiDex)
           app_gradle = "android/app/build.gradle"
           if os.path.exists(app_gradle):
               with open(app_gradle, "r", encoding="utf-8") as f:
                   ag = f.read()
+              ag = re.sub(r"versionCode\s+\d+", "versionCode 115", ag)
+              ag = re.sub(r'versionName\s+"[^"]*"', 'versionName "1.1.5"', ag)
               if "androidx.media:media" not in ag:
                   ag = ag.replace(
                       "dependencies {",
@@ -2362,14 +2856,28 @@ jobs:
       - name: Publish public installable APK to GitHub Releases
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: latest
-          name: Sonora APK (Instalable para todos)
+          tag_name: v1.1.5
+          name: Sonora APK v1.1.5 (Instalable para todos)
+          draft: false
+          prerelease: false
+          make_latest: "true"
           body: |
-            ## Descarga e instala Sonora en tu teléfono Android
-            1. Toca **`Sonora.apk`** abajo para descargarla.
+            ## Sonora v1.1.5 — Descarga e instala en tu teléfono Android
+            1. Toca **`Sonora.apk`** abajo para descargarla (enlace directo: https://github.com/${{ github.repository }}/releases/latest/download/Sonora.apk).
             2. Ábrela y acepta **"Instalar aplicaciones desconocidas"** si tu teléfono lo solicita.
-            3. ¡Listo! Funciona en Android 6 a 15 con controles de navegación (botones o gestos de deslizamiento), controles del teléfono y reproducción en segundo plano.
+            3. **Novedades v1.1.5:** extractor nativo de YouTube estilo SnapTube dentro del teléfono (Innertube con sesión de visitante + lectura directa + motor WebView oculto), búsquedas precisas y Top 20 real de cada artista sin canciones indias, letras en pantalla completa personalizables (8 colores, 6 animaciones de salida y 3 tamaños), y optimización de fluidez y memoria para Android 6 a 15.
           files: Sonora.apk
-          make_latest: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Print direct shareable APK download link
+        run: |
+          {
+            echo "### Enlace directo para compartir Sonora APK v1.1.5"
+            echo ""
+            echo "Comparte este enlace para que otras personas descarguen la app sin iniciar sesión en GitHub:"
+            echo ""
+            echo "**https://github.com/${{ github.repository }}/releases/latest/download/Sonora.apk**"
+            echo ""
+            echo "> **Importante:** Asegúrate de que el repositorio esté en modo **Public** (Settings → General → Danger Zone → Change visibility → Public)."
+          } >> "$GITHUB_STEP_SUMMARY"

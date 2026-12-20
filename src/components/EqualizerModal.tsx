@@ -1,57 +1,28 @@
-import React, { useEffect, useRef } from 'react';
+import React from 'react';
 import { Sliders, RotateCcw, X, Volume2, Disc3 } from 'lucide-react';
 import { EQ_FREQ_LABELS, EQ_PRESETS } from '../data/catalog';
-import { sonoraDsp } from '../services/audioEngine';
 import { EqPresetName, EqualizerSettings } from '../types/media';
+import { MusicReactiveBar } from './MusicReactiveBar';
 
 interface EqualizerModalProps {
   open: boolean;
   settings: EqualizerSettings;
+  visualizerBarSkinId?: string;
+  isPlaying?: boolean;
   onChange: (next: EqualizerSettings) => void;
   onClose: () => void;
 }
 
 const PRESET_NAMES = Object.keys(EQ_PRESETS) as EqPresetName[];
 
-export const EqualizerModal: React.FC<EqualizerModalProps> = ({ open, settings, onChange, onClose }) => {
-  const spectrumRef = useRef<HTMLCanvasElement | null>(null);
-
-  useEffect(() => {
-    if (!open) return;
-    let rafId = 0;
-    const canvas = spectrumRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-
-    const accent = getComputedStyle(document.documentElement).getPropertyValue('--sonora-accent').trim() || '#1DB954';
-
-    const draw = () => {
-      const w = canvas.width;
-      const h = canvas.height;
-      ctx.clearRect(0, 0, w, h);
-
-      const data = sonoraDsp.getFrequencyData();
-      const bars = 28;
-      const gap = 4;
-      const barW = (w - gap * (bars - 1)) / bars;
-
-      for (let i = 0; i < bars; i++) {
-        const val = (data[i] || 0) / 255;
-        const barH = Math.max(4, val * (h - 8));
-        ctx.fillStyle = settings.enabled ? accent : 'rgba(255,255,255,0.28)';
-        ctx.globalAlpha = 0.35 + val * 0.65;
-        ctx.beginPath();
-        ctx.roundRect(i * (barW + gap), h - barH, barW, barH, 3);
-        ctx.fill();
-      }
-      ctx.globalAlpha = 1;
-      rafId = requestAnimationFrame(draw);
-    };
-    draw();
-    return () => cancelAnimationFrame(rafId);
-  }, [open, settings.enabled]);
-
+export const EqualizerModal: React.FC<EqualizerModalProps> = ({
+  open,
+  settings,
+  visualizerBarSkinId,
+  isPlaying = false,
+  onChange,
+  onClose,
+}) => {
   if (!open) return null;
 
   const handleBandChange = (idx: number, val: number) => {
@@ -139,9 +110,14 @@ export const EqualizerModal: React.FC<EqualizerModalProps> = ({ open, settings, 
           </div>
         </div>
 
-        {/* Live Spectrum Canvas */}
+        {/* Live Spectrum Canvas with selectable bar skin */}
         <div className="rounded-xl bg-[#121212] border border-white/5 p-3 mb-5">
-          <canvas ref={spectrumRef} width={560} height={64} className="w-full h-16 block" />
+          <MusicReactiveBar
+            skinId={visualizerBarSkinId}
+            enabled={settings.enabled}
+            isPlaying={isPlaying}
+            height={68}
+          />
         </div>
 
         {/* Presets */}

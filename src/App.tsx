@@ -207,6 +207,9 @@ export default function App() {
   const hlsRef = useRef<Hls | null>(null);
   const abortControllersRef = useRef<Map<string, AbortController>>(new Map());
   const blobUrlCacheRef = useRef<Map<string, string>>(new Map());
+  const downloadFailedUrlsRef = useRef<Map<string, Set<string>>>(new Map());
+  const nativeTaskStateRef = useRef<Map<string, { task: DownloadTask; currentUrl: string }>>(new Map());
+  const startTaskDownloadRef = useRef<((task: DownloadTask, isRetry?: boolean) => Promise<void>) | null>(null);
 
   const currentTrack = useMemo(
     () =>
@@ -1682,6 +1685,8 @@ export default function App() {
             };
           }
           if (ev.status === 'completed') {
+            nativeTaskStateRef.current.delete(ev.taskId);
+            downloadFailedUrlsRef.current.delete(ev.taskId);
             const localUri = ev.localUri || '';
             if (localUri) {
               setTracks((prevTracks) => {
@@ -1746,7 +1751,28 @@ export default function App() {
             };
           }
           if (ev.status === 'canceled') {
+            nativeTaskStateRef.current.delete(ev.taskId);
             return { ...t, status: 'paused' };
+          }
+          // Automatic multi-source retry inside Android APK before reporting an error
+          const activeNative = nativeTaskStateRef.current.get(ev.taskId);
+          if (activeNative) {
+            const failedSet = downloadFailedUrlsRef.current.get(ev.taskId) || new Set<string>();
+            if (activeNative.currentUrl) failedSet.add(activeNative.currentUrl);
+            downloadFailedUrlsRef.current.set(ev.taskId, failedSet);
+            nativeTaskStateRef.current.delete(ev.taskId);
+            if (failedSet.size < 4 && startTaskDownloadRef.current) {
+              const retryTask = activeNative.task;
+              window.setTimeout(() => {
+                startTaskDownloadRef.current?.(retryTask, true);
+              }, 250);
+              return {
+                ...t,
+                status: 'downloading',
+                errorMessage: undefined,
+                progress: Math.min(t.progress, 5),
+              };
+            }
           }
           return {
             ...t,
@@ -2022,11 +2048,17 @@ export default function App() {
     [refreshStorageStats]
   );
 
-  // Real FFmpeg transcode & chunked download runner
+  // Real FFmpeg transcode & resilient multi-source download runner
   const startTaskDownload = useCallback(
-    async (task: DownloadTask) => {
+    async (task: DownloadTask, isRetry = false) => {
       const controller = new AbortController();
       abortControllersRef.current.set(task.id, controller);
+
+      if (!isRetry) {
+        downloadFailedUrlsRef.current.set(task.id, new Set<string>());
+      }
+      const failedUrls = downloadFailedUrlsRef.current.get(task.id) || new Set<string>();
+      downloadFailedUrlsRef.current.set(task.id, failedUrls);
 
       setDownloadTasks((prev) =>
         prev.map((t) => (t.id === task.id ? { ...t, status: 'downloading', errorMessage: undefined } : t))
@@ -2034,10 +2066,9 @@ export default function App() {
 
       try {
         // Strip /api/proxy wrapper if present so backend or standalone APK fetches clean upstream URL
-        let rawSource = task.sourceUrl || '';
-        if (rawSource.startsWith('/api/proxy?url=')) {
-          rawSource = decodeURIComponent(rawSource.replace('/api/proxy?url=', ''));
-        }
+        const initialCleanSource = (task.sourceUrl || '').startsWith('/api/proxy?url=')
+          ? decodeURIComponent((task.sourceUrl || '').replace('/api/proxy?url=', ''))
+          : task.sourceUrl || '';
 
         // Request Android storage/multimedia permissions on first download
         if (mediaPermission !== 'granted' && task.saveToDevice) {
@@ -2046,274 +2077,360 @@ export default function App() {
         }
 
         const useBackend = await isBackendAvailable();
-        let effectiveUa = task.userAgent;
+        const ytMatch = /(?:v=|youtu\.be\/|shorts\/|embed\/|live\/)([a-zA-Z0-9_-]{11})/.exec(initialCleanSource);
+        const ytId =
+          task.youtubeId ||
+          ytMatch?.[1] ||
+          (task.mediaId.startsWith('yt-') ? task.mediaId.slice(3) : undefined);
 
-        // Auto-upgrade missing URLs, relative /api/ URLs (when no backend exists), YouTube links,
-        // OR any 30-second preview clip (Apple Music / iTunes / Deezer / album tracks) to FULL length!
-        const isYtLink = /youtube\.com\/|youtu\.be\//i.test(rawSource);
-        const isShortPreview = isPreviewUrl(rawSource) || task.isFullTrack === false;
-        if (!rawSource || (!useBackend && rawSource.startsWith('/api/')) || isYtLink || isShortPreview) {
-          const ytMatch = /(?:v=|youtu\.be\/|shorts\/|embed\/|live\/)([a-zA-Z0-9_-]{11})/.exec(rawSource);
-          const ytId =
-            task.youtubeId ||
-            ytMatch?.[1] ||
-            (task.mediaId.startsWith('yt-') ? task.mediaId.slice(3) : undefined);
+        const maxAttempts = 4;
+        let lastErr: Error | null = null;
+        let succeeded = false;
 
-          const resolved = await resolveFullMediaForTrack({
-            youtubeId: ytId,
-            title: task.title,
-            artist: task.artist,
-            sourceUrl: rawSource && !isYtLink ? rawSource : undefined,
-            mode: task.mode,
-            expectedDuration: task.expectedDuration,
-          });
+        for (let attempt = 0; attempt < maxAttempts; attempt++) {
+          if (controller.signal.aborted) return;
 
-          if (resolved.url && resolved.isFullTrack && !isPreviewUrl(resolved.url)) {
-            rawSource = resolved.url;
-            if (resolved.userAgent) effectiveUa = resolved.userAgent;
-          } else {
-            throw new Error(
-              'Se omitió el clip de 30 segundos. No se encontró una versión completa disponible para este título.'
-            );
-          }
-        }
+          let rawSource = initialCleanSource;
+          let effectiveUa = task.userAgent;
 
-        // Inside standalone Android APK: use native MediaStore streaming downloader
-        // (supports MP3/M4A/Opus/MP4/HLS of ANY size with Range resume + chunked YouTube blocks + zero cookies!)
-        if (!useBackend && hasNativeDownloader() && /^https?:\/\//i.test(rawSource)) {
-          const lowerSrc = rawSource.toLowerCase();
-          const isMp4Audio =
-            task.mode === 'audio' &&
-            (lowerSrc.includes('saavncdn.com') ||
-              lowerSrc.includes('mime=audio%2fmp4') ||
-              lowerSrc.includes('mime=audio/mp4') ||
-              lowerSrc.includes('.m4a') ||
-              lowerSrc.includes('.mp4'));
-          const isWebmAudio =
-            task.mode === 'audio' &&
-            (lowerSrc.includes('mime=audio%2fwebm') ||
-              lowerSrc.includes('mime=audio/webm') ||
-              lowerSrc.includes('.webm'));
-          const guessMime =
-            task.mode === 'video'
-              ? 'video/mp4'
-              : isMp4Audio
-                ? 'audio/mp4'
-                : isWebmAudio
-                  ? 'audio/webm'
-                  : 'audio/mpeg';
-          const baseName = task.filename.replace(/\.[a-z0-9]{2,5}$/i, '') || 'sonora_track';
-          const realFilename =
-            task.mode === 'video'
-              ? `${baseName}.mp4`
-              : isMp4Audio
-                ? `${baseName}.m4a`
-                : isWebmAudio
-                  ? `${baseName}.webm`
-                  : task.filename;
+          const isYtLink = /youtube\.com\/|youtu\.be\//i.test(rawSource);
+          const isShortPreview = isPreviewUrl(rawSource) || task.isFullTrack === false;
+          const alreadyFailed = Boolean(rawSource && failedUrls.has(rawSource));
+          const needsResolve =
+            !rawSource ||
+            (!useBackend && rawSource.startsWith('/api/')) ||
+            isYtLink ||
+            isShortPreview ||
+            alreadyFailed ||
+            isRetry ||
+            attempt > 0;
 
-          const result = await nativeDownloadFile({
-            taskId: task.id,
-            url: rawSource,
-            filename: realFilename,
-            title: task.title,
-            artist: task.artist,
-            mode: task.mode,
-            mimeType: guessMime,
-            userAgent: effectiveUa,
-          });
-          if (result?.started) {
-            // Live progress, completion, localUri saving, and notifications are handled by onNativeDownloadProgress!
-            return;
-          }
-        }
+          if (needsResolve) {
+            const resolved = await resolveFullMediaForTrack({
+              youtubeId: ytId,
+              title: task.title,
+              artist: task.artist,
+              sourceUrl:
+                rawSource && !isYtLink && !failedUrls.has(rawSource) ? rawSource : undefined,
+              mode: task.mode,
+              expectedDuration: task.expectedDuration,
+              excludeUrls: Array.from(failedUrls),
+              allowAnyFallback: false,
+            });
 
-        let resp: Response;
-
-        if (useBackend) {
-          const params = new URLSearchParams({
-            mediaId: task.mediaId,
-            url: rawSource,
-            mode: task.mode,
-            format: task.formatLabel,
-            bitrate: task.qualityLabel,
-            resolution: task.qualityLabel,
-            title: task.title,
-            artist: task.artist,
-            album: task.artist,
-            sourceApp: 'Sonora',
-            cover:
-              task.coverUrl.startsWith('/src/assets/images/') || task.coverUrl.startsWith('http')
-                ? task.coverUrl
-                : '',
-            filename: task.filename,
-            saveToVault: task.id.includes('novault') ? '0' : '1',
-          });
-
-          resp = await fetch(`/api/transcode-download?${params.toString()}`, {
-            signal: controller.signal,
-            credentials: 'omit',
-          });
-        } else {
-          resp = await fetch(rawSource, {
-            signal: controller.signal,
-            credentials: 'omit',
-            cache: 'no-store',
-          });
-        }
-
-        if (!resp.ok) {
-          let errMsg = `HTTP ${resp.status}`;
-          try {
-            const errJson = (await resp.json()) as { error?: string };
-            if (errJson?.error) errMsg = errJson.error;
-          } catch {
-            // ignore non-json
-          }
-          throw new Error(errMsg);
-        }
-
-        const total = Number(resp.headers.get('content-length')) || task.totalBytes || 3500000;
-        const reader = resp.body?.getReader();
-        const chunks: BlobPart[] = [];
-        let received = 0;
-        const startMs = performance.now();
-
-        if (reader) {
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            if (value) {
-              chunks.push(value);
-              received += value.length;
-              const elapsedSec = Math.max(0.2, (performance.now() - startMs) / 1000);
-              const speed = received / elapsedSec;
-              const pct = Math.min(98, (received / Math.max(total, received)) * 100);
-              setDownloadTasks((prev) =>
-                prev.map((t) =>
-                  t.id === task.id
-                    ? {
-                        ...t,
-                        downloadedBytes: received,
-                        totalBytes: Math.max(total, received),
-                        progress: pct,
-                        speedBytesPerSec: speed,
-                      }
-                    : t
-                )
+            if (resolved.url && !failedUrls.has(resolved.url)) {
+              rawSource = resolved.url;
+              if (resolved.userAgent) effectiveUa = resolved.userAgent;
+            } else if (
+              initialCleanSource &&
+              /^https?:\/\//i.test(initialCleanSource) &&
+              !isYtLink &&
+              !failedUrls.has(initialCleanSource)
+            ) {
+              // Last-resort fallback: use the original source URL so the song still downloads
+              rawSource = initialCleanSource;
+            } else {
+              lastErr = new Error(
+                useBackend && (ytId || isYtLink)
+                  ? 'Esta canción solo está en YouTube y la vista previa web está bloqueada por YouTube. Descárgala desde el APK Sonora v1.1.5 en tu teléfono.'
+                  : 'No se encontró otra fuente disponible para descargar esta canción.'
               );
+              break;
             }
           }
-        } else {
-          const buf = await resp.arrayBuffer();
-          chunks.push(new Uint8Array(buf));
-          received = buf.byteLength;
-        }
 
-        const vaultFileHeader = useBackend ? resp.headers.get('x-sonora-vault-file') || '' : '';
-        const mime =
-          resp.headers.get('content-type') ||
-          (task.mode === 'video' ? 'video/mp4' : task.formatLabel === 'M4A' ? 'audio/mp4' : 'audio/mpeg');
-        const blob = new Blob(chunks, { type: mime });
-        const kind = task.mode === 'video' ? 'video' : 'audio';
-
-        try {
-          await saveMediaBlob(task.mediaId, kind, blob);
-        } catch {
-          // Proceed even if IndexedDB storage quota is reached on large HD MP4 files
-        }
-        const objectUrl = URL.createObjectURL(blob);
-        blobUrlCacheRef.current.set(`${task.mediaId}:${kind}`, objectUrl);
-        const vaultStreamUrl = vaultFileHeader
-          ? `/api/vault/file/${encodeURIComponent(vaultFileHeader)}`
-          : objectUrl;
-
-        setTracks((prev) => {
-          const exists = prev.some((tr) => tr.id === task.mediaId);
-          if (exists) {
-            return prev.map((tr) =>
-              tr.id === task.mediaId
-                ? {
-                    ...tr,
-                    isDownloaded: true,
-                    sizeBytes: blob.size,
-                    format: `${task.formatLabel} ${task.qualityLabel}`,
-                    sourceUrl: tr.sourceUrl || task.sourceUrl,
-                    audioUrl: kind === 'audio' ? objectUrl : tr.audioUrl || objectUrl,
-                    videoUrl: kind === 'video' ? vaultStreamUrl : tr.videoUrl,
-                    hasVideo: tr.hasVideo || kind === 'video',
-                  }
-                : tr
-            );
+          if (!rawSource) {
+            lastErr = new Error('No se encontró una fuente descargable para esta canción.');
+            break;
           }
-          const newItem: MediaItem = {
-            id: task.mediaId,
-            title: task.title,
-            artist: task.artist,
-            album: 'Descargas',
-            year: new Date().getFullYear(),
-            duration: 0,
-            genre: task.mode === 'video' ? 'Video descargado' : 'Audio descargado',
-            coverUrl: task.coverUrl,
-            accentColor: '#1DB954',
-            audioUrl: kind === 'audio' ? objectUrl : vaultStreamUrl,
-            videoUrl: kind === 'video' ? vaultStreamUrl : undefined,
-            hasVideo: task.mode === 'video',
-            format: `${task.formatLabel} ${task.qualityLabel}`,
-            sizeBytes: blob.size,
-            isDownloaded: true,
-            sourceUrl: task.sourceUrl,
-            addedAt: Date.now(),
-          };
-          return [newItem, ...prev];
-        });
 
-        setDownloadTasks((prev) =>
-          prev.map((t) =>
-            t.id === task.id
-              ? {
-                  ...t,
-                  status: 'completed',
-                  progress: 100,
-                  downloadedBytes: blob.size,
-                  totalBytes: blob.size,
-                  vaultFilename: vaultFileHeader || undefined,
-                  downloadBlobUrl: objectUrl,
+          // Inside standalone Android APK: use native MediaStore streaming downloader
+          // (supports MP3/M4A/Opus/MP4/HLS of ANY size with Range resume + chunked YouTube blocks + zero cookies!)
+          if (!useBackend && hasNativeDownloader() && /^https?:\/\//i.test(rawSource)) {
+            const lowerSrc = rawSource.toLowerCase();
+            const isMp4Audio =
+              task.mode === 'audio' &&
+              (lowerSrc.includes('saavncdn.com') ||
+                lowerSrc.includes('mime=audio%2fmp4') ||
+                lowerSrc.includes('mime=audio/mp4') ||
+                lowerSrc.includes('.m4a') ||
+                lowerSrc.includes('.mp4'));
+            const isWebmAudio =
+              task.mode === 'audio' &&
+              (lowerSrc.includes('mime=audio%2fwebm') ||
+                lowerSrc.includes('mime=audio/webm') ||
+                lowerSrc.includes('.webm'));
+            const guessMime =
+              task.mode === 'video'
+                ? 'video/mp4'
+                : isMp4Audio
+                  ? 'audio/mp4'
+                  : isWebmAudio
+                    ? 'audio/webm'
+                    : 'audio/mpeg';
+            const baseName = task.filename.replace(/\.[a-z0-9]{2,5}$/i, '') || 'sonora_track';
+            const realFilename =
+              task.mode === 'video'
+                ? `${baseName}.mp4`
+                : isMp4Audio
+                  ? `${baseName}.m4a`
+                  : isWebmAudio
+                    ? `${baseName}.webm`
+                    : task.filename;
+
+            nativeTaskStateRef.current.set(task.id, { task, currentUrl: rawSource });
+            const result = await nativeDownloadFile({
+              taskId: task.id,
+              url: rawSource,
+              filename: realFilename,
+              title: task.title,
+              artist: task.artist,
+              mode: task.mode,
+              mimeType: guessMime,
+              userAgent: effectiveUa,
+            });
+            if (result?.started) {
+              // Live progress, completion, localUri saving, and automatic retry on error are handled by onNativeDownloadProgress!
+              return;
+            }
+            nativeTaskStateRef.current.delete(task.id);
+          }
+
+          // Try downloading this candidate URL via a resilient delivery chain:
+          // Backend: transcode-download -> /api/proxy direct stream -> direct fetch
+          // Standalone Web: direct fetch
+          const deliveryCandidates: Array<{ url: string; viaTranscode: boolean }> = [];
+          if (useBackend) {
+            const params = new URLSearchParams({
+              mediaId: task.mediaId,
+              url: rawSource,
+              mode: task.mode,
+              format: task.formatLabel,
+              bitrate: task.qualityLabel,
+              resolution: task.qualityLabel,
+              title: task.title,
+              artist: task.artist,
+              album: task.artist,
+              sourceApp: 'Sonora',
+              cover:
+                task.coverUrl.startsWith('/src/assets/images/') || task.coverUrl.startsWith('http')
+                  ? task.coverUrl
+                  : '',
+              filename: task.filename,
+              saveToVault: task.id.includes('novault') ? '0' : '1',
+            });
+            deliveryCandidates.push({
+              url: `/api/transcode-download?${params.toString()}`,
+              viaTranscode: true,
+            });
+            if (/^https?:\/\//i.test(rawSource)) {
+              deliveryCandidates.push({
+                url: `/api/proxy?url=${encodeURIComponent(rawSource)}`,
+                viaTranscode: false,
+              });
+            }
+          }
+          if (rawSource && (rawSource.startsWith('/') || /^https?:\/\//i.test(rawSource))) {
+            deliveryCandidates.push({ url: rawSource, viaTranscode: false });
+          }
+
+          let blob: Blob | null = null;
+          let vaultFileHeader = '';
+          let finalMime =
+            task.mode === 'video' ? 'video/mp4' : task.formatLabel === 'M4A' ? 'audio/mp4' : 'audio/mpeg';
+
+          for (const candidate of deliveryCandidates) {
+            if (controller.signal.aborted) return;
+            try {
+              const resp = await fetch(candidate.url, {
+                signal: controller.signal,
+                credentials: 'omit',
+                cache: 'no-store',
+              });
+              if (!resp.ok) {
+                let errMsg = `HTTP ${resp.status}`;
+                try {
+                  const errJson = (await resp.json()) as { error?: string };
+                  if (errJson?.error) errMsg = errJson.error;
+                } catch {
+                  // ignore non-json
                 }
-              : t
-          )
-        );
-        refreshStorageStats();
-        fetchVault();
+                lastErr = new Error(errMsg);
+                continue;
+              }
 
-        let savedDevicePath: string | null = null;
-        if (task.saveToDevice) {
-          savedDevicePath = await saveBlobToDeviceStorage(blob, task.filename, task.mode);
-          if (!savedDevicePath) {
-            const a = document.createElement('a');
-            a.href = vaultFileHeader
-              ? `/api/vault/file/${encodeURIComponent(vaultFileHeader)}?download=1`
-              : objectUrl;
-            a.download = task.filename;
-            a.rel = 'noopener';
-            document.body.appendChild(a);
-            a.click();
-            a.remove();
+              const total = Number(resp.headers.get('content-length')) || task.totalBytes || 3500000;
+              const reader = resp.body?.getReader();
+              const chunks: BlobPart[] = [];
+              let received = 0;
+              const startMs = performance.now();
+
+              if (reader) {
+                while (true) {
+                  const { done, value } = await reader.read();
+                  if (done) break;
+                  if (value) {
+                    chunks.push(value);
+                    received += value.length;
+                    const elapsedSec = Math.max(0.2, (performance.now() - startMs) / 1000);
+                    const speed = received / elapsedSec;
+                    const pct = Math.min(98, (received / Math.max(total, received)) * 100);
+                    setDownloadTasks((prev) =>
+                      prev.map((t) =>
+                        t.id === task.id
+                          ? {
+                              ...t,
+                              downloadedBytes: received,
+                              totalBytes: Math.max(total, received),
+                              progress: pct,
+                              speedBytesPerSec: speed,
+                            }
+                          : t
+                      )
+                    );
+                  }
+                }
+              } else {
+                const buf = await resp.arrayBuffer();
+                chunks.push(new Uint8Array(buf));
+                received = buf.byteLength;
+              }
+
+              if (received < 512) {
+                lastErr = new Error('El archivo descargado está vacío.');
+                continue;
+              }
+
+              vaultFileHeader = candidate.viaTranscode
+                ? resp.headers.get('x-sonora-vault-file') || ''
+                : '';
+              const headerMime = resp.headers.get('content-type') || '';
+              if (headerMime && !headerMime.includes('text/html') && !headerMime.includes('application/json')) {
+                finalMime = headerMime;
+              } else if (headerMime.includes('text/html')) {
+                lastErr = new Error('El servidor respondió una página web en vez del archivo de audio.');
+                continue;
+              }
+
+              blob = new Blob(chunks, { type: finalMime });
+              break;
+            } catch (err) {
+              if ((err as Error)?.name === 'AbortError') return;
+              lastErr = err instanceof Error ? err : new Error('Error al descargar archivo.');
+            }
           }
+
+          if (!blob) {
+            failedUrls.add(rawSource);
+            continue;
+          }
+
+          const kind = task.mode === 'video' ? 'video' : 'audio';
+          try {
+            await saveMediaBlob(task.mediaId, kind, blob);
+          } catch {
+            // Proceed even if IndexedDB storage quota is reached on large HD MP4 files
+          }
+          const objectUrl = URL.createObjectURL(blob);
+          blobUrlCacheRef.current.set(`${task.mediaId}:${kind}`, objectUrl);
+          const vaultStreamUrl = vaultFileHeader
+            ? `/api/vault/file/${encodeURIComponent(vaultFileHeader)}`
+            : objectUrl;
+
+          setTracks((prev) => {
+            const exists = prev.some((tr) => tr.id === task.mediaId);
+            if (exists) {
+              return prev.map((tr) =>
+                tr.id === task.mediaId
+                  ? {
+                      ...tr,
+                      isDownloaded: true,
+                      sizeBytes: blob!.size,
+                      format: `${task.formatLabel} ${task.qualityLabel}`,
+                      sourceUrl: tr.sourceUrl || task.sourceUrl,
+                      audioUrl: kind === 'audio' ? objectUrl : tr.audioUrl || objectUrl,
+                      videoUrl: kind === 'video' ? vaultStreamUrl : tr.videoUrl,
+                      hasVideo: tr.hasVideo || kind === 'video',
+                    }
+                  : tr
+              );
+            }
+            const newItem: MediaItem = {
+              id: task.mediaId,
+              title: task.title,
+              artist: task.artist,
+              album: 'Descargas',
+              year: new Date().getFullYear(),
+              duration: 0,
+              genre: task.mode === 'video' ? 'Video descargado' : 'Audio descargado',
+              coverUrl: task.coverUrl,
+              accentColor: '#1DB954',
+              audioUrl: kind === 'audio' ? objectUrl : vaultStreamUrl,
+              videoUrl: kind === 'video' ? vaultStreamUrl : undefined,
+              hasVideo: task.mode === 'video',
+              format: `${task.formatLabel} ${task.qualityLabel}`,
+              sizeBytes: blob!.size,
+              isDownloaded: true,
+              sourceUrl: task.sourceUrl,
+              addedAt: Date.now(),
+            };
+            return [newItem, ...prev];
+          });
+
+          setDownloadTasks((prev) =>
+            prev.map((t) =>
+              t.id === task.id
+                ? {
+                    ...t,
+                    status: 'completed',
+                    progress: 100,
+                    downloadedBytes: blob!.size,
+                    totalBytes: blob!.size,
+                    vaultFilename: vaultFileHeader || undefined,
+                    downloadBlobUrl: objectUrl,
+                  }
+                : t
+            )
+          );
+          refreshStorageStats();
+          fetchVault();
+
+          let savedDevicePath: string | null = null;
+          if (task.saveToDevice) {
+            savedDevicePath = await saveBlobToDeviceStorage(blob, task.filename, task.mode);
+            if (!savedDevicePath) {
+              const a = document.createElement('a');
+              a.href = vaultFileHeader
+                ? `/api/vault/file/${encodeURIComponent(vaultFileHeader)}?download=1`
+                : objectUrl;
+              a.download = task.filename;
+              a.rel = 'noopener';
+              document.body.appendChild(a);
+              a.click();
+              a.remove();
+            }
+          }
+
+          setNotifications((prev) => [
+            {
+              id: `dl-${Date.now()}`,
+              title: 'Descarga completada',
+              detail: savedDevicePath
+                ? `${task.title} guardada sin conexión en Sonora y en ${savedDevicePath}.`
+                : `${task.title} (${task.formatLabel} · ${task.qualityLabel}) lista sin conexión.`,
+              timestamp: Date.now(),
+              read: false,
+            },
+            ...prev,
+          ]);
+          downloadFailedUrlsRef.current.delete(task.id);
+          succeeded = true;
+          break;
         }
 
-        setNotifications((prev) => [
-          {
-            id: `dl-${Date.now()}`,
-            title: 'Descarga completada',
-            detail: savedDevicePath
-              ? `${task.title} guardada sin conexión en Sonora y en ${savedDevicePath}.`
-              : `${task.title} (${task.formatLabel} · ${task.qualityLabel}) lista sin conexión.`,
-            timestamp: Date.now(),
-            read: false,
-          },
-          ...prev,
-        ]);
+        if (!succeeded) {
+          throw lastErr || new Error('No se pudo descargar después de intentar varias fuentes.');
+        }
       } catch (err) {
         if ((err as Error)?.name === 'AbortError') return;
         const message =
@@ -2333,6 +2450,7 @@ export default function App() {
     },
     [refreshStorageStats, fetchVault, mediaPermission]
   );
+  startTaskDownloadRef.current = startTaskDownload;
 
   const handleConfirmDownload = useCallback(
     (choice: DownloadChoice, resolvedTarget: DownloadSheetTarget) => {
@@ -2490,6 +2608,7 @@ export default function App() {
 
   const handlePauseTask = useCallback((id: string) => {
     abortControllersRef.current.get(id)?.abort();
+    nativeTaskStateRef.current.delete(id);
     nativeCancelDownload(id);
     setDownloadTasks((prev) => prev.map((t) => (t.id === id ? { ...t, status: 'paused' } : t)));
   }, []);
@@ -2504,6 +2623,8 @@ export default function App() {
 
   const handleCancelTask = useCallback((id: string) => {
     abortControllersRef.current.get(id)?.abort();
+    nativeTaskStateRef.current.delete(id);
+    downloadFailedUrlsRef.current.delete(id);
     nativeCancelDownload(id);
     setDownloadTasks((prev) => prev.filter((t) => t.id !== id));
   }, []);
@@ -2912,8 +3033,10 @@ export default function App() {
         currentTime={currentTime}
         duration={duration || currentTrack?.duration || 0}
         playButtonSkinId={appSettings.playButtonSkinId}
+        visualizerBarSkinId={appSettings.visualizerBarSkinId}
         overlayOpen={searchOverlayOpen || Boolean(detailTrack)}
         onTogglePlay={handleTogglePlay}
+        onSeek={handleSeek}
         onToggleFavorite={handleToggleFavorite}
         onNext={handleNext}
         onPrev={handlePrev}
@@ -3039,6 +3162,7 @@ export default function App() {
         repeat={repeat}
         queue={queue}
         playButtonSkinId={appSettings.playButtonSkinId}
+        visualizerBarSkinId={appSettings.visualizerBarSkinId}
         videoElementRef={videoRef}
         ytContainerRef={ytContainerRef}
         onClose={() => {
@@ -3065,6 +3189,8 @@ export default function App() {
       <EqualizerModal
         open={eqOpen}
         settings={eqSettings}
+        visualizerBarSkinId={appSettings.visualizerBarSkinId}
+        isPlaying={isPlaying}
         onChange={setEqSettings}
         onClose={() => setEqOpen(false)}
       />

@@ -7,8 +7,13 @@ import {
   Edit3,
   ListMusic,
   Loader2,
+  Maximize2,
+  Minimize2,
   MoreVertical,
   Music,
+  Palette,
+  Pause,
+  Play,
   Plus,
   RefreshCw,
   Repeat,
@@ -29,6 +34,7 @@ import { fetchTrackLyrics, TrackLyrics } from '../services/lyricsApi';
 import { CanvasMusicVideo } from './CanvasMusicVideo';
 import { GlowingPlayButton } from './GlowingPlayButton';
 import { formatTime } from './MiniPlayer';
+import { MusicReactiveBar } from './MusicReactiveBar';
 
 interface FullPlayerModalProps {
   open: boolean;
@@ -43,6 +49,7 @@ interface FullPlayerModalProps {
   repeat: RepeatMode;
   queue: MediaItem[];
   playButtonSkinId?: string;
+  visualizerBarSkinId?: string;
   videoElementRef: React.RefObject<HTMLVideoElement | null>;
   ytContainerRef: React.RefObject<HTMLDivElement | null>;
   onClose: () => void;
@@ -61,6 +68,127 @@ interface FullPlayerModalProps {
   onRemoveFromQueue: (id: string) => void;
 }
 
+type LyricsExitStyle = 'fade' | 'blur' | 'slide' | 'shrink' | 'drift' | 'cinema';
+type LyricsFontSize = 'sm' | 'md' | 'lg';
+
+interface LyricsPrefs {
+  themeId: string;
+  exitStyle: LyricsExitStyle;
+  fontSize: LyricsFontSize;
+}
+
+const LYRICS_PREFS_KEY = 'sonora_lyrics_prefs_v1';
+
+const LYRICS_THEMES: Array<{
+  id: string;
+  label: string;
+  swatch: string;
+  activeColor: string;
+  glow: string;
+  bg: (dominant: string) => string;
+}> = [
+  {
+    id: 'auto',
+    label: 'Auto',
+    swatch: 'linear-gradient(135deg, #2D3B42, #1DB954)',
+    activeColor: '#FFFFFF',
+    glow: 'rgba(255,255,255,0.28)',
+    bg: (dom) => `linear-gradient(180deg, ${dom} 0%, ${dom}d8 42%, #0c0d0f 100%)`,
+  },
+  {
+    id: 'emerald',
+    label: 'Esmeralda',
+    swatch: '#1DB954',
+    activeColor: '#4ADE80',
+    glow: 'rgba(34,197,94,0.45)',
+    bg: () => 'linear-gradient(180deg, #064E3B 0%, #052E16 55%, #070A09 100%)',
+  },
+  {
+    id: 'oled',
+    label: 'Negro OLED',
+    swatch: '#09090B',
+    activeColor: '#FFFFFF',
+    glow: 'rgba(255,255,255,0.35)',
+    bg: () => 'linear-gradient(180deg, #000000 0%, #050507 100%)',
+  },
+  {
+    id: 'aurora',
+    label: 'Aurora',
+    swatch: 'linear-gradient(135deg, #2DD4BF, #8B5CF6)',
+    activeColor: '#67E8F9',
+    glow: 'rgba(56,189,248,0.45)',
+    bg: () => 'linear-gradient(180deg, #134E4A 0%, #1E1B4B 58%, #090714 100%)',
+  },
+  {
+    id: 'fire',
+    label: 'Fuego',
+    swatch: 'linear-gradient(135deg, #FACC15, #DC2626)',
+    activeColor: '#FDE047',
+    glow: 'rgba(249,115,22,0.48)',
+    bg: () => 'linear-gradient(180deg, #7C2D12 0%, #450A0A 58%, #0E0707 100%)',
+  },
+  {
+    id: 'ocean',
+    label: 'Océano',
+    swatch: 'linear-gradient(135deg, #38BDF8, #1D4ED8)',
+    activeColor: '#7DD3FC',
+    glow: 'rgba(56,189,248,0.42)',
+    bg: () => 'linear-gradient(180deg, #0C4A6E 0%, #172554 58%, #060913 100%)',
+  },
+  {
+    id: 'amethyst',
+    label: 'Amatista',
+    swatch: 'linear-gradient(135deg, #E879F9, #7C3AED)',
+    activeColor: '#F0ABFC',
+    glow: 'rgba(217,70,239,0.44)',
+    bg: () => 'linear-gradient(180deg, #581C87 0%, #3B0764 56%, #0D0712 100%)',
+  },
+  {
+    id: 'gold',
+    label: 'Oro Real',
+    swatch: 'linear-gradient(135deg, #FEF08A, #CA8A04)',
+    activeColor: '#FEF08A',
+    glow: 'rgba(250,204,21,0.44)',
+    bg: () => 'linear-gradient(180deg, #713F12 0%, #422006 58%, #0E0A05 100%)',
+  },
+];
+
+const LYRICS_EXIT_STYLES: Array<{ id: LyricsExitStyle; label: string }> = [
+  { id: 'fade', label: 'Suave' },
+  { id: 'blur', label: 'Desenfoque' },
+  { id: 'slide', label: 'Subir' },
+  { id: 'shrink', label: 'Encoger' },
+  { id: 'drift', label: 'Lateral' },
+  { id: 'cinema', label: 'Cine' },
+];
+
+const LYRICS_FONT_SIZES: Array<{ id: LyricsFontSize; label: string }> = [
+  { id: 'sm', label: 'Chica' },
+  { id: 'md', label: 'Normal' },
+  { id: 'lg', label: 'Grande' },
+];
+
+function loadLyricsPrefs(): LyricsPrefs {
+  try {
+    const raw = localStorage.getItem(LYRICS_PREFS_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<LyricsPrefs>;
+      return {
+        themeId: typeof parsed.themeId === 'string' ? parsed.themeId : 'auto',
+        exitStyle:
+          parsed.exitStyle && ['fade', 'blur', 'slide', 'shrink', 'drift', 'cinema'].includes(parsed.exitStyle)
+            ? parsed.exitStyle
+            : 'fade',
+        fontSize:
+          parsed.fontSize && ['sm', 'md', 'lg'].includes(parsed.fontSize) ? parsed.fontSize : 'md',
+      };
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return { themeId: 'auto', exitStyle: 'fade', fontSize: 'md' };
+}
+
 export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
   open,
   initialShowLyrics = false,
@@ -74,6 +202,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
   repeat,
   queue,
   playButtonSkinId,
+  visualizerBarSkinId,
   videoElementRef,
   ytContainerRef,
   onClose,
@@ -94,6 +223,9 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
   const [dominantColor, setDominantColor] = useState('#2D3B42');
   const [showQueue, setShowQueue] = useState(false);
   const [showLyrics, setShowLyrics] = useState(false);
+  const [lyricsFullscreen, setLyricsFullscreen] = useState(false);
+  const [showLyricsCustomize, setShowLyricsCustomize] = useState(false);
+  const [lyricsPrefs, setLyricsPrefs] = useState<LyricsPrefs>(loadLyricsPrefs);
   const [menuOpen, setMenuOpen] = useState(false);
   const [lyrics, setLyrics] = useState<TrackLyrics | null>(null);
   const [loadingLyrics, setLoadingLyrics] = useState(false);
@@ -102,6 +234,18 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
   const [dragTime, setDragTime] = useState<number | null>(null);
   const activeLineRef = useRef<HTMLButtonElement | null>(null);
 
+  const updateLyricsPrefs = (patch: Partial<LyricsPrefs>) => {
+    setLyricsPrefs((prev) => {
+      const next = { ...prev, ...patch };
+      try {
+        localStorage.setItem(LYRICS_PREFS_KEY, JSON.stringify(next));
+      } catch {
+        // ignore quota errors
+      }
+      return next;
+    });
+  };
+
   useEffect(() => {
     if (open && initialShowLyrics) {
       setShowLyrics(true);
@@ -109,6 +253,8 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
     }
     if (!open) {
       setMenuOpen(false);
+      setLyricsFullscreen(false);
+      setShowLyricsCustomize(false);
     }
   }, [open, initialShowLyrics]);
 
@@ -153,10 +299,10 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
   }, [lyrics, currentTime]);
 
   useEffect(() => {
-    if (showLyrics && activeLyricIndex >= 0 && activeLineRef.current) {
+    if ((showLyrics || lyricsFullscreen) && activeLyricIndex >= 0 && activeLineRef.current) {
       activeLineRef.current.scrollIntoView({ behavior: 'smooth', block: 'center' });
     }
-  }, [showLyrics, activeLyricIndex]);
+  }, [showLyrics, lyricsFullscreen, activeLyricIndex]);
 
   if (!track) return null;
 
@@ -288,94 +434,324 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
             <div ref={ytContainerRef} className="w-full h-full" />
           </div>
 
-          {showLyrics ? (
-            <div className="w-full max-w-xl rounded-2xl bg-black/50 backdrop-blur-md border border-white/10 p-5 h-[52vh] flex flex-col">
-              <div className="flex items-center justify-between pb-3 border-b border-white/10 mb-3 shrink-0">
-                <div className="min-w-0">
-                  <h3 className="text-base font-bold text-white flex items-center gap-2">
-                    <AlignLeft className="w-4 h-4 text-[var(--sonora-accent)]" />
-                    <span>Letras</span>
-                  </h3>
-                  <p className="text-xs text-zinc-400 truncate">
-                    {lyrics && lyrics.syncedLines.length > 0
-                      ? 'Sincronizadas en tiempo real · Toca una línea para saltar'
-                      : `${track.title} · ${track.artist}`}
-                  </p>
-                </div>
-                <div className="flex items-center gap-1.5 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => setLyricsNonce((n) => n + 1)}
-                    aria-label="Recargar letras"
-                    className="min-w-[34px] min-h-[34px] flex items-center justify-center rounded-lg bg-white/10 hover:bg-white/20 text-white"
-                  >
-                    <RefreshCw className={`w-3.5 h-3.5 ${loadingLyrics ? 'animate-spin' : ''}`} />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setShowLyrics(false)}
-                    className="text-xs font-semibold text-white px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/20"
-                  >
-                    Cerrar
-                  </button>
-                </div>
-              </div>
+          {showLyrics ? (() => {
+            const activeTheme = LYRICS_THEMES.find((t) => t.id === lyricsPrefs.themeId) || LYRICS_THEMES[0];
+            const activeSizeCls =
+              lyricsPrefs.fontSize === 'lg'
+                ? lyricsFullscreen ? 'text-3xl sm:text-5xl' : 'text-2xl sm:text-3xl'
+                : lyricsPrefs.fontSize === 'sm'
+                  ? lyricsFullscreen ? 'text-xl sm:text-2xl' : 'text-lg sm:text-xl'
+                  : lyricsFullscreen ? 'text-2xl sm:text-4xl' : 'text-xl sm:text-2xl';
+            const inactiveSizeCls =
+              lyricsPrefs.fontSize === 'lg'
+                ? lyricsFullscreen ? 'text-lg sm:text-2xl' : 'text-base sm:text-lg'
+                : lyricsPrefs.fontSize === 'sm'
+                  ? lyricsFullscreen ? 'text-sm sm:text-base' : 'text-xs sm:text-sm'
+                  : lyricsFullscreen ? 'text-base sm:text-xl' : 'text-sm sm:text-base';
+            const plainSizeCls =
+              lyricsPrefs.fontSize === 'lg'
+                ? lyricsFullscreen ? 'text-xl sm:text-3xl' : 'text-base sm:text-lg'
+                : lyricsPrefs.fontSize === 'sm'
+                  ? 'text-sm sm:text-base'
+                  : lyricsFullscreen ? 'text-lg sm:text-2xl' : 'text-sm sm:text-base';
+            const currentPct =
+              duration > 0 ? Math.min(100, Math.max(0, ((dragTime ?? currentTime) / duration) * 100)) : 0;
 
-              <div className="flex-1 overflow-y-auto pr-1 space-y-2.5">
-                {loadingLyrics ? (
-                  <div className="h-full flex flex-col items-center justify-center gap-2.5 text-zinc-300">
-                    <Loader2 className="w-6 h-6 animate-spin text-[var(--sonora-accent)]" />
-                    <p className="text-xs">Buscando letra de la canción...</p>
-                  </div>
-                ) : lyrics && lyrics.syncedLines.length > 0 ? (
-                  <div className="py-12 space-y-3 text-center">
-                    {lyrics.syncedLines.map((line, i) => {
-                      const isActive = i === activeLyricIndex;
-                      const isPast = activeLyricIndex >= 0 && i < activeLyricIndex;
-                      return (
-                        <button
-                          key={`${line.timeSec}-${i}`}
-                          ref={isActive ? activeLineRef : undefined}
-                          type="button"
-                          onClick={() => onSeek(line.timeSec)}
-                          className={`block w-full text-center px-3 py-1 rounded-xl transition-all duration-200 ${
-                            isActive
-                              ? 'text-xl sm:text-2xl font-extrabold text-white scale-[1.02]'
-                              : isPast
-                                ? 'text-sm sm:text-base font-medium text-zinc-400 hover:text-zinc-200'
-                                : 'text-sm sm:text-base font-medium text-zinc-500 hover:text-zinc-200'
-                          }`}
-                        >
-                          {line.text}
-                        </button>
-                      );
-                    })}
-                  </div>
-                ) : lyrics && lyrics.plainLyrics ? (
-                  <div className="py-3 px-2 whitespace-pre-line text-center text-sm sm:text-base leading-relaxed font-medium text-zinc-100">
-                    {lyrics.plainLyrics}
-                  </div>
-                ) : (
-                  <div className="h-full flex flex-col items-center justify-center gap-3 text-center px-4">
-                    <AlignLeft className="w-8 h-8 text-zinc-500" />
-                    <p className="text-sm font-semibold text-zinc-200">
-                      {lyricsError
-                        ? 'No se pudieron obtener las letras ahora.'
-                        : 'Aún no encontramos la letra de esta canción.'}
+            return (
+              <div
+                className={
+                  lyricsFullscreen
+                    ? 'fixed inset-0 z-[70] flex flex-col px-5 sm:px-10 pt-4 pb-6 pb-safe'
+                    : 'w-full max-w-xl rounded-2xl backdrop-blur-md border border-white/10 p-5 h-[52vh] flex flex-col transition-colors duration-300'
+                }
+                style={{
+                  background: lyricsFullscreen
+                    ? activeTheme.bg(dominantColor)
+                    : lyricsPrefs.themeId === 'auto'
+                      ? 'rgba(0,0,0,0.5)'
+                      : activeTheme.bg(dominantColor),
+                }}
+              >
+                <div className={`flex items-center justify-between gap-2 pb-3 border-b border-white/10 mb-3 shrink-0 ${lyricsFullscreen ? 'max-w-3xl w-full mx-auto' : ''}`}>
+                  <div className="min-w-0">
+                    <h3 className="text-base font-bold text-white flex items-center gap-2 truncate">
+                      <AlignLeft className="w-4 h-4 shrink-0" style={{ color: activeTheme.activeColor }} />
+                      <span className="truncate">{lyricsFullscreen ? track.title : 'Letras'}</span>
+                    </h3>
+                    <p className="text-xs text-white/70 truncate">
+                      {lyricsFullscreen
+                        ? track.artist
+                        : lyrics && lyrics.syncedLines.length > 0
+                          ? 'Sincronizadas en tiempo real · Toca una línea para saltar'
+                          : `${track.title} · ${track.artist}`}
                     </p>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setShowLyricsCustomize((v) => !v)}
+                      aria-label="Personalizar letras"
+                      title="Personalizar colores y animación"
+                      className={`min-w-[34px] min-h-[34px] flex items-center justify-center rounded-lg transition-colors ${
+                        showLyricsCustomize
+                          ? 'bg-white text-black'
+                          : 'bg-white/10 hover:bg-white/20 text-white'
+                      }`}
+                    >
+                      <Palette className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setLyricsFullscreen((v) => !v)}
+                      aria-label={lyricsFullscreen ? 'Salir de pantalla completa' : 'Ver letra en pantalla completa'}
+                      title={lyricsFullscreen ? 'Minimizar' : 'Pantalla completa'}
+                      className="min-w-[34px] min-h-[34px] flex items-center justify-center rounded-lg bg-white/10 hover:bg-white/20 text-white"
+                    >
+                      {lyricsFullscreen ? (
+                        <Minimize2 className="w-3.5 h-3.5" />
+                      ) : (
+                        <Maximize2 className="w-3.5 h-3.5" />
+                      )}
+                    </button>
                     <button
                       type="button"
                       onClick={() => setLyricsNonce((n) => n + 1)}
-                      className="min-h-[38px] px-4 rounded-xl bg-[var(--sonora-accent)] text-xs font-bold text-black inline-flex items-center gap-1.5"
+                      aria-label="Recargar letras"
+                      className="min-w-[34px] min-h-[34px] flex items-center justify-center rounded-lg bg-white/10 hover:bg-white/20 text-white"
                     >
-                      <RefreshCw className="w-3.5 h-3.5" />
-                      <span>Reintentar</span>
+                      <RefreshCw className={`w-3.5 h-3.5 ${loadingLyrics ? 'animate-spin' : ''}`} />
                     </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setLyricsFullscreen(false);
+                        setShowLyricsCustomize(false);
+                        setShowLyrics(false);
+                      }}
+                      className="text-xs font-semibold text-white px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/20"
+                    >
+                      Cerrar
+                    </button>
+                  </div>
+                </div>
+
+                {/* Customization Drawer: Colors, Exit Animation, Font Size */}
+                {showLyricsCustomize && (
+                  <div className={`mb-3 p-3 rounded-xl bg-black/45 border border-white/15 space-y-3 shrink-0 ${lyricsFullscreen ? 'max-w-3xl w-full mx-auto' : ''}`}>
+                    <div>
+                      <p className="text-[11px] font-bold text-white/75 mb-1.5">Color de la letra</p>
+                      <div className="flex flex-wrap gap-2">
+                        {LYRICS_THEMES.map((theme) => {
+                          const selected = lyricsPrefs.themeId === theme.id;
+                          return (
+                            <button
+                              key={theme.id}
+                              type="button"
+                              onClick={() => updateLyricsPrefs({ themeId: theme.id })}
+                              className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold border transition-all ${
+                                selected
+                                  ? 'border-white bg-white/15 text-white'
+                                  : 'border-white/10 bg-white/5 text-white/75 hover:bg-white/10'
+                              }`}
+                            >
+                              <span
+                                className="w-3.5 h-3.5 rounded-full shrink-0 border border-white/25"
+                                style={{ background: theme.swatch }}
+                              />
+                              <span>{theme.label}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <div>
+                      <p className="text-[11px] font-bold text-white/75 mb-1.5">Manera de desaparecer las letras</p>
+                      <div className="grid grid-cols-3 sm:grid-cols-6 gap-1.5">
+                        {LYRICS_EXIT_STYLES.map((st) => {
+                          const selected = lyricsPrefs.exitStyle === st.id;
+                          return (
+                            <button
+                              key={st.id}
+                              type="button"
+                              onClick={() => updateLyricsPrefs({ exitStyle: st.id })}
+                              className={`py-1.5 px-2 rounded-lg text-[11px] font-semibold border transition-colors ${
+                                selected
+                                  ? 'border-white bg-white text-black'
+                                  : 'border-white/10 bg-white/5 text-white/80 hover:bg-white/10'
+                              }`}
+                            >
+                              {st.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-3">
+                      <p className="text-[11px] font-bold text-white/75">Tamaño de letra</p>
+                      <div className="flex items-center gap-1.5">
+                        {LYRICS_FONT_SIZES.map((fs) => {
+                          const selected = lyricsPrefs.fontSize === fs.id;
+                          return (
+                            <button
+                              key={fs.id}
+                              type="button"
+                              onClick={() => updateLyricsPrefs({ fontSize: fs.id })}
+                              className={`py-1 px-2.5 rounded-lg text-[11px] font-semibold border transition-colors ${
+                                selected
+                                  ? 'border-white bg-white text-black'
+                                  : 'border-white/10 bg-white/5 text-white/80 hover:bg-white/10'
+                              }`}
+                            >
+                              {fs.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                <div className={`flex-1 overflow-y-auto pr-1 space-y-2.5 no-scrollbar ${lyricsFullscreen ? 'max-w-3xl w-full mx-auto' : ''}`}>
+                  {loadingLyrics ? (
+                    <div className="h-full flex flex-col items-center justify-center gap-2.5 text-zinc-300">
+                      <Loader2 className="w-6 h-6 animate-spin" style={{ color: activeTheme.activeColor }} />
+                      <p className="text-xs">Buscando letra de la canción...</p>
+                    </div>
+                  ) : lyrics && lyrics.syncedLines.length > 0 ? (
+                    <div className={`${lyricsFullscreen ? 'py-28 space-y-5' : 'py-12 space-y-3'} text-center`}>
+                      {lyrics.syncedLines.map((line, i) => {
+                        const isActive = i === activeLyricIndex;
+                        const isPast = activeLyricIndex >= 0 && i < activeLyricIndex;
+                        const exitCls = isPast
+                          ? `sonora-lyric-past-${lyricsPrefs.exitStyle}`
+                          : !isActive
+                            ? `sonora-lyric-future-${lyricsPrefs.exitStyle}`
+                            : '';
+                        return (
+                          <button
+                            key={`${line.timeSec}-${i}`}
+                            ref={isActive ? activeLineRef : undefined}
+                            type="button"
+                            onClick={() => onSeek(line.timeSec)}
+                            className={`sonora-lyric-line block w-full text-center px-3 py-1 rounded-xl ${
+                              isActive
+                                ? `${activeSizeCls} font-extrabold scale-[1.03] opacity-100`
+                                : `${inactiveSizeCls} font-semibold hover:opacity-90 ${exitCls}`
+                            }`}
+                            style={
+                              isActive
+                                ? {
+                                    color: activeTheme.activeColor,
+                                    textShadow: `0 0 22px ${activeTheme.glow}`,
+                                  }
+                                : { color: 'rgba(255,255,255,0.92)' }
+                            }
+                          >
+                            {line.text}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : lyrics && lyrics.plainLyrics ? (
+                    <div
+                      className={`py-4 px-2 whitespace-pre-line text-center leading-relaxed font-semibold ${plainSizeCls}`}
+                      style={{ color: activeTheme.activeColor === '#FFFFFF' ? '#f4f4f5' : activeTheme.activeColor }}
+                    >
+                      {lyrics.plainLyrics}
+                    </div>
+                  ) : (
+                    <div className="h-full flex flex-col items-center justify-center gap-3 text-center px-4">
+                      <AlignLeft className="w-8 h-8 text-zinc-400" />
+                      <p className="text-sm font-semibold text-zinc-100">
+                        {lyricsError
+                          ? 'No se pudieron obtener las letras ahora.'
+                          : 'Aún no encontramos la letra de esta canción.'}
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => setLyricsNonce((n) => n + 1)}
+                        className="min-h-[38px] px-4 rounded-xl bg-[var(--sonora-accent)] text-xs font-bold text-black inline-flex items-center gap-1.5"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        <span>Reintentar</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                {/* Compact playback strip while viewing lyrics in fullscreen */}
+                {lyricsFullscreen && (
+                  <div className="max-w-3xl w-full mx-auto pt-3 border-t border-white/10 mt-2 shrink-0 space-y-2.5">
+                    <div className="flex items-center gap-2.5">
+                      <span className="text-[11px] font-mono text-white/75 tabular-nums w-10 text-right">
+                        {formatTime(dragTime ?? currentTime)}
+                      </span>
+                      <input
+                        type="range"
+                        min={0}
+                        max={duration || 100}
+                        step={0.5}
+                        value={dragTime ?? currentTime}
+                        aria-label="Adelantar o atrasar canción"
+                        onChange={(e) => setDragTime(Number(e.target.value))}
+                        onMouseUp={(e) => {
+                          onSeek(Number((e.target as HTMLInputElement).value));
+                          setDragTime(null);
+                        }}
+                        onTouchEnd={(e) => {
+                          onSeek(Number((e.target as HTMLInputElement).value));
+                          setDragTime(null);
+                        }}
+                        className="sonora-range flex-1"
+                        style={{
+                          accentColor: activeTheme.activeColor,
+                          background: `linear-gradient(to right, ${activeTheme.activeColor} ${currentPct}%, rgba(255,255,255,0.22) ${currentPct}%)`,
+                          height: '4px',
+                          borderRadius: '9999px',
+                        }}
+                      />
+                      <span className="text-[11px] font-mono text-white/75 tabular-nums w-10">
+                        {formatTime(duration)}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-center gap-6">
+                      <button
+                        type="button"
+                        onClick={onPrev}
+                        aria-label="Anterior"
+                        className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-full text-white/90 hover:bg-white/10"
+                      >
+                        <SkipBack className="w-6 h-6 fill-current" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={onTogglePlay}
+                        aria-label={isPlaying ? 'Pausar' : 'Reproducir'}
+                        className="w-14 h-14 flex items-center justify-center rounded-full text-black shadow-xl active:scale-95 transition-transform"
+                        style={{ background: activeTheme.activeColor }}
+                      >
+                        {isPlaying ? (
+                          <Pause className="w-6 h-6 fill-current" />
+                        ) : (
+                          <Play className="w-6 h-6 fill-current ml-0.5" />
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={onNext}
+                        aria-label="Siguiente"
+                        className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-full text-white/90 hover:bg-white/10"
+                      >
+                        <SkipForward className="w-6 h-6 fill-current" />
+                      </button>
+                    </div>
                   </div>
                 )}
               </div>
-            </div>
-          ) : showQueue ? (
+            );
+          })() : showQueue ? (
             <div className="w-full max-w-xl rounded-2xl bg-black/45 backdrop-blur-md border border-white/10 p-4 max-h-[52vh] flex flex-col">
               <div className="flex items-center justify-between pb-3 border-b border-white/10 mb-3">
                 <div>
@@ -523,6 +899,15 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
           </div>
 
           <div className="space-y-1.5">
+            <div className="px-0.5 pb-0.5 opacity-95">
+              <MusicReactiveBar
+                skinId={visualizerBarSkinId}
+                enabled={true}
+                isPlaying={isPlaying}
+                height={34}
+                compact
+              />
+            </div>
             <input
               type="range"
               min={0}

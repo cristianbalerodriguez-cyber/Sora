@@ -1,7 +1,13 @@
 import { fetchWithTimeout } from './nativeAndroid';
 import { MultiSourceResult } from '../types/media';
 import { AlbumSummary, searchAlbumsMultiSource } from './albumApi';
-import { isStrictFullOriginal } from './clientMediaApi';
+import {
+  containsWholePhrase,
+  isIndianNoise,
+  isStrictFullOriginal,
+  normalizeSearchText,
+  searchMusicMultiSource,
+} from './clientMediaApi';
 
 export interface ArtistSummary {
   id: string;
@@ -145,9 +151,12 @@ export async function searchArtistsMultiSource(query: string): Promise<ArtistSum
         };
         for (const a of data.data?.results || []) {
           if (!a.id || !a.name) continue;
+          const decodedName = decodeHtml(a.name);
+          if (isIndianNoise(decodedName, undefined, q)) continue;
+          if (!containsWholePhrase(decodedName, q) && !containsWholePhrase(q, decodedName)) continue;
           upsert({
             id: `saavn-art:${a.id}`,
-            name: decodeHtml(a.name),
+            name: decodedName,
             coverUrl: pickBestImg(a.image),
             genre: 'Artista',
             saavnId: a.id,
@@ -180,9 +189,12 @@ export async function searchArtistsMultiSource(query: string): Promise<ArtistSum
         };
         for (const a of data.data?.results || []) {
           if (!a.id || !a.name) continue;
+          const decodedName = decodeHtml(a.name);
+          if (isIndianNoise(decodedName, undefined, q)) continue;
+          if (!containsWholePhrase(decodedName, q) && !containsWholePhrase(q, decodedName)) continue;
           upsert({
             id: `saavn-art:${a.id}`,
-            name: decodeHtml(a.name),
+            name: decodedName,
             coverUrl: pickBestImg(a.image),
             genre: 'Artista',
             saavnId: a.id,
@@ -295,6 +307,7 @@ export async function searchPlaylistsMultiSource(query: string): Promise<Playlis
             results?: Array<{
               id?: string;
               name?: string;
+              language?: string;
               songCount?: string | number;
               firstname?: string;
               image?: Array<{ link?: string; url?: string }>;
@@ -303,9 +316,11 @@ export async function searchPlaylistsMultiSource(query: string): Promise<Playlis
         };
         for (const p of data.data?.results || []) {
           if (!p.id || !p.name) continue;
+          const decodedName = decodeHtml(p.name);
+          if (isIndianNoise(`${decodedName} ${p.firstname || ''}`, p.language, q)) continue;
           push({
             id: p.id,
-            name: decodeHtml(p.name),
+            name: decodedName,
             coverUrl: pickBestImg(p.image),
             songCount: Number(p.songCount) || 0,
             subtitle: p.firstname ? `Lista · ${decodeHtml(p.firstname)}` : 'Lista oficial · 320 kbps',
@@ -329,6 +344,7 @@ export async function searchPlaylistsMultiSource(query: string): Promise<Playlis
             results?: Array<{
               id?: string;
               name?: string;
+              language?: string;
               songCount?: string | number;
               image?: Array<{ url?: string; link?: string }>;
             }>;
@@ -336,9 +352,11 @@ export async function searchPlaylistsMultiSource(query: string): Promise<Playlis
         };
         for (const p of data.data?.results || []) {
           if (!p.id || !p.name) continue;
+          const decodedName = decodeHtml(p.name);
+          if (isIndianNoise(decodedName, p.language, q)) continue;
           push({
             id: p.id,
-            name: decodeHtml(p.name),
+            name: decodedName,
             coverUrl: pickBestImg(p.image),
             songCount: Number(p.songCount) || 0,
             subtitle: 'Lista editorial · 320 kbps',
@@ -375,6 +393,7 @@ export async function fetchPlaylistTracks(playlistId: string): Promise<MultiSour
             id?: string;
             name?: string;
             duration?: string | number;
+            language?: string;
             primaryArtists?: string;
             album?: { name?: string };
             image?: Array<{ link?: string; url?: string }>;
@@ -389,13 +408,17 @@ export async function fetchPlaylistTracks(playlistId: string): Promise<MultiSour
           .map((s): MultiSourceResult | null => {
             const audioUrl = pickBestAudio(s.downloadUrl);
             if (!audioUrl) return null;
+            const title = decodeHtml(s.name || '');
+            const artistName = decodeHtml(s.primaryArtists || 'Artista');
+            const albumName = decodeHtml(s.album?.name || data.data?.name || 'Lista');
+            if (isIndianNoise(`${title} ${artistName} ${albumName}`, s.language, data.data?.name)) return null;
             return {
               id: `studio-${s.id}`,
               sourceApp: 'Estudio 320k',
               versionLabel: 'Canción Original Completa',
-              title: decodeHtml(s.name || ''),
-              artist: decodeHtml(s.primaryArtists || 'Artista'),
-              album: decodeHtml(s.album?.name || data.data?.name || 'Lista'),
+              title,
+              artist: artistName,
+              album: albumName,
               duration: Number(s.duration) || 0,
               coverUrl: pickBestImg(s.image),
               hasVideo: false,
@@ -406,7 +429,7 @@ export async function fetchPlaylistTracks(playlistId: string): Promise<MultiSour
               maxQualityLabel: 'M4A / MP3 320 kbps',
             };
           })
-          .filter((x): x is MultiSourceResult => x !== null && isStrictFullOriginal(x));
+          .filter((x): x is MultiSourceResult => x !== null && isStrictFullOriginal(x, data.data?.name));
       }
     }
   } catch {
@@ -428,6 +451,7 @@ export async function fetchPlaylistTracks(playlistId: string): Promise<MultiSour
             id?: string;
             name?: string;
             duration?: string | number;
+            language?: string;
             artists?: { primary?: Array<{ name?: string }> };
             album?: { name?: string };
             image?: Array<{ url?: string; link?: string }>;
@@ -441,14 +465,19 @@ export async function fetchPlaylistTracks(playlistId: string): Promise<MultiSour
         .map((s): MultiSourceResult | null => {
           const audioUrl = pickBestAudio(s.downloadUrl);
           if (!audioUrl) return null;
-          const artistName = (s.artists?.primary || []).map((a) => a.name).filter(Boolean).join(', ');
+          const artistName = decodeHtml(
+            (s.artists?.primary || []).map((a) => a.name).filter(Boolean).join(', ') || 'Artista'
+          );
+          const title = decodeHtml(s.name || '');
+          const albumName = decodeHtml(s.album?.name || data.data?.name || 'Lista');
+          if (isIndianNoise(`${title} ${artistName} ${albumName}`, s.language, data.data?.name)) return null;
           return {
             id: `studio-${s.id}`,
             sourceApp: 'Estudio 320k',
             versionLabel: 'Canción Original Completa',
-            title: decodeHtml(s.name || ''),
-            artist: decodeHtml(artistName || 'Artista'),
-            album: decodeHtml(s.album?.name || data.data?.name || 'Lista'),
+            title,
+            artist: artistName,
+            album: albumName,
             duration: Number(s.duration) || 0,
             coverUrl: pickBestImg(s.image),
             hasVideo: false,
@@ -459,7 +488,7 @@ export async function fetchPlaylistTracks(playlistId: string): Promise<MultiSour
             maxQualityLabel: 'M4A / MP3 320 kbps',
           };
         })
-        .filter((x): x is MultiSourceResult => x !== null && isStrictFullOriginal(x));
+        .filter((x): x is MultiSourceResult => x !== null && isStrictFullOriginal(x, data.data?.name));
     }
   } catch {
     // return empty
@@ -507,16 +536,107 @@ async function fetchItunesArtistAlbums(itunesId: number, artistName: string): Pr
 }
 
 /**
+ * Looks up an artist's official Apple Music / iTunes ID by name when missing.
+ */
+async function resolveItunesArtistId(artistName: string): Promise<number | undefined> {
+  try {
+    const resp = await fetchWithTimeout(
+      `https://itunes.apple.com/search?term=${encodeURIComponent(artistName)}&entity=musicArtist&limit=5`,
+      { credentials: 'omit' },
+      6000
+    );
+    if (!resp.ok) return undefined;
+    const data = (await resp.json()) as {
+      results?: Array<{ artistId?: number; artistName?: string }>;
+    };
+    const exact = (data.results || []).find(
+      (a) => a.artistId && a.artistName && normalizeSearchText(a.artistName) === normalizeSearchText(artistName)
+    );
+    const partial = (data.results || []).find(
+      (a) => a.artistId && a.artistName && containsWholePhrase(a.artistName, artistName)
+    );
+    return exact?.artistId || partial?.artistId || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Fetches the artist's REAL official Top 20 songs from Apple Music / iTunes catalog.
+ * (No previewUrl is attached so Sonora resolves & downloads the full song transparently.)
+ */
+async function fetchItunesArtistTopSongs(
+  itunesId: number,
+  artistName: string,
+  fallbackCover: string
+): Promise<MultiSourceResult[]> {
+  try {
+    const resp = await fetchWithTimeout(
+      `https://itunes.apple.com/lookup?id=${encodeURIComponent(String(itunesId))}&entity=song&limit=45`,
+      { credentials: 'omit' },
+      7000
+    );
+    if (!resp.ok) return [];
+    const data = (await resp.json()) as {
+      results?: Array<{
+        wrapperType?: string;
+        trackId?: number;
+        trackName?: string;
+        artistName?: string;
+        collectionName?: string;
+        trackTimeMillis?: number;
+        artworkUrl100?: string;
+        trackViewUrl?: string;
+      }>;
+    };
+    const out: MultiSourceResult[] = [];
+    const seen = new Set<string>();
+    for (const t of data.results || []) {
+      if (t.wrapperType !== 'track' || !t.trackId || !t.trackName) continue;
+      const trackArtist = t.artistName || artistName;
+      if (!containsWholePhrase(trackArtist, artistName)) continue;
+      const durSec = t.trackTimeMillis ? Math.round(t.trackTimeMillis / 1000) : 0;
+      if (durSec > 0 && durSec <= 40) continue;
+      const normKey = normalizeSearchText(t.trackName.replace(/\s*\([^)]*\)\s*/g, ' ').trim());
+      if (!normKey || seen.has(normKey)) continue;
+      seen.add(normKey);
+      out.push({
+        id: `top-art-${t.trackId}`,
+        sourceApp: 'Apple Music',
+        versionLabel: 'Éxito Oficial',
+        title: t.trackName,
+        artist: trackArtist,
+        album: t.collectionName || artistName,
+        duration: durSec,
+        coverUrl: (t.artworkUrl100 || '').replace('100x100bb', '600x600bb') || fallbackCover,
+        hasVideo: false,
+        isFullTrack: true,
+        externalPageUrl: t.trackViewUrl,
+        downloadableDirect: true,
+        maxQualityLabel: 'MP3 / M4A 320 kbps',
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+/**
  * Builds a complete Spotify-style Artist profile:
- * - Canciones más famosas (strictly full original 320 kbps tracks, ZERO 30s clips!)
+ * - Top 20 REAL famous songs of THIS artist (Apple Music official hits + YouTube official videos, ZERO Indian songs!)
  * - Álbumes originales (merged official discography)
- * - Listas / Playlists oficiales del artista
+ * - Listas / Playlists oficiales verificadas del artista
  */
 export async function fetchArtistProfile(artist: ArtistSummary): Promise<ArtistProfileData> {
-  const [playlists, searchedAlbums, itunesAlbums, songSearchResp] = await Promise.all([
+  const effectiveItunesId = artist.itunesId || (await resolveItunesArtistId(artist.name));
+
+  const [playlists, searchedAlbums, itunesAlbums, itunesTopSongs, youtubeSongs, songSearchResp] = await Promise.all([
     searchPlaylistsMultiSource(artist.name),
     searchAlbumsMultiSource(artist.name),
-    artist.itunesId ? fetchItunesArtistAlbums(artist.itunesId, artist.name) : Promise.resolve([]),
+    effectiveItunesId ? fetchItunesArtistAlbums(effectiveItunesId, artist.name) : Promise.resolve([]),
+    effectiveItunesId ? fetchItunesArtistTopSongs(effectiveItunesId, artist.name, artist.coverUrl) : Promise.resolve([]),
+    searchMusicMultiSource(artist.name, 'youtube').catch(() => [] as MultiSourceResult[]),
     fetchWithTimeout(
       `https://jiosaavn-api-privatecvc2.vercel.app/search/songs?query=${encodeURIComponent(artist.name)}&limit=20`,
       { credentials: 'omit' },
@@ -526,29 +646,59 @@ export async function fetchArtistProfile(artist: ArtistSummary): Promise<ArtistP
       .catch(() => null),
   ]);
 
-  const artistNorm = normName(artist.name);
+  const artistMatchesStrict = (candidateArtist: string, candidateTitle?: string) => {
+    if (containsWholePhrase(candidateArtist, artist.name)) return true;
+    // Allow YouTube channels where title clearly starts with "Artist - Song"
+    if (candidateTitle && containsWholePhrase(candidateTitle, artist.name)) return true;
+    return false;
+  };
+
   const topMap = new Map<string, MultiSourceResult>();
   const addSong = (s: MultiSourceResult) => {
     if (!isStrictFullOriginal(s, artist.name)) return;
-    const key = normName(s.title);
+    // Strip "(Official Video)" / "[Lyrics]" for deduplication key so the same hit doesn't repeat
+    const cleanKeyTitle = (s.title || '')
+      .replace(/\((official|video|audio|lyrics?|letra|hd|4k|en vivo|live|remastered|visualizer)[^)]*\)/gi, '')
+      .replace(/\[(official|video|audio|lyrics?|letra|hd|4k|visualizer)[^\]]*\]/gi, '')
+      .replace(/\|.*$/, '')
+      .trim();
+    const key = normalizeSearchText(cleanKeyTitle || s.title);
     if (!key || topMap.has(key)) return;
     topMap.set(key, s);
   };
 
-  // 1. Best source for authentic famous hits: artist's editorial "Let's Play - {Artist}" playlist!
-  const officialPlaylist =
-    playlists.find((p) => normName(p.name).includes(artistNorm) && p.songCount >= 5) ||
-    playlists[0];
+  // 1. PRIMARY: Official Apple Music / iTunes Top Hits (100% authentic artist catalog, zero Indian noise!)
+  for (const s of itunesTopSongs) {
+    addSong(s);
+  }
+
+  // 2. Official YouTube tracks by THIS exact artist (skips concerts/mixes > 10 minutes)
+  for (const yt of youtubeSongs) {
+    if (yt.duration > 600) continue;
+    if (/\b(concert|concierto|halftime|tiny\s*desk|interview|entrevista|podcast|reaction|full\s*album|mix)\b/i.test(yt.title)) {
+      continue;
+    }
+    if (!artistMatchesStrict(yt.artist, yt.title)) continue;
+    addSong(yt);
+  }
+
+  // 3. Only use a JioSaavn playlist if its name contains the EXACT artist name as a whole phrase
+  //    AND every track genuinely credits THIS exact artist and is NOT Indian noise!
+  const officialPlaylist = playlists.find(
+    (p) =>
+      containsWholePhrase(p.name, artist.name) &&
+      !isIndianNoise(p.name, undefined, artist.name) &&
+      p.songCount >= 5
+  );
   if (officialPlaylist) {
     const plSongs = await fetchPlaylistTracks(officialPlaylist.id);
     for (const s of plSongs) {
-      if (normName(s.artist).includes(artistNorm) || plSongs.length <= 25) {
-        addSong(s);
-      }
+      if (!containsWholePhrase(s.artist, artist.name)) continue;
+      addSong(s);
     }
   }
 
-  // 2. Supplement with direct full-length JioSaavn song search (strictly filtered to artist match)
+  // 4. Supplement with direct full-length JioSaavn songs ONLY if exact artist & non-Indian language
   const rawSongs =
     (songSearchResp as {
       data?: {
@@ -556,6 +706,7 @@ export async function fetchArtistProfile(artist: ArtistSummary): Promise<ArtistP
           id?: string;
           name?: string;
           duration?: string | number;
+          language?: string;
           primaryArtists?: string;
           album?: { name?: string };
           image?: Array<{ link?: string; url?: string }>;
@@ -569,14 +720,17 @@ export async function fetchArtistProfile(artist: ArtistSummary): Promise<ArtistP
     const audioUrl = pickBestAudio(s.downloadUrl);
     if (!audioUrl) continue;
     const primary = decodeHtml(s.primaryArtists || '');
-    if (!normName(primary).includes(artistNorm)) continue;
+    const title = decodeHtml(s.name || '');
+    const albumName = decodeHtml(s.album?.name || artist.name);
+    if (isIndianNoise(`${title} ${primary} ${albumName}`, s.language, artist.name)) continue;
+    if (!containsWholePhrase(primary, artist.name)) continue;
     addSong({
       id: `studio-${s.id}`,
       sourceApp: 'Estudio 320k',
       versionLabel: 'Canción Original Completa',
-      title: decodeHtml(s.name || ''),
+      title,
       artist: primary || artist.name,
-      album: decodeHtml(s.album?.name || artist.name),
+      album: albumName,
       duration: Number(s.duration) || 0,
       coverUrl: pickBestImg(s.image) || artist.coverUrl,
       hasVideo: false,
@@ -588,12 +742,12 @@ export async function fetchArtistProfile(artist: ArtistSummary): Promise<ArtistP
     });
   }
 
-  // 3. Merge official albums (preferring complete Apple Music discography + matching JioSaavn albums)
+  // 5. Merge official albums (preferring complete Apple Music discography + strictly matching albums)
   const albumMap = new Map<string, AlbumSummary>();
   for (const a of [...itunesAlbums, ...searchedAlbums]) {
     if (!a.title) continue;
-    // Prefer albums actually belonging to this artist
-    if (itunesAlbums.length > 0 && a.source !== 'itunes' && !normName(a.artist).includes(artistNorm)) {
+    if (isIndianNoise(`${a.title} ${a.artist}`, undefined, artist.name)) continue;
+    if (a.source !== 'itunes' && !containsWholePhrase(a.artist, artist.name)) {
       continue;
     }
     const key = normName(a.title);
@@ -608,16 +762,20 @@ export async function fetchArtistProfile(artist: ArtistSummary): Promise<ArtistP
     return yb - ya;
   });
 
-  // Backfill portrait cover if needed
+  const cleanPlaylists = playlists.filter(
+    (p) => !isIndianNoise(p.name, undefined, artist.name) && containsWholePhrase(p.name, artist.name)
+  );
+
   const hydratedArtist: ArtistSummary = {
     ...artist,
+    itunesId: effectiveItunesId,
     coverUrl: artist.coverUrl || officialPlaylist?.coverUrl || albums[0]?.coverUrl || '',
   };
 
   return {
     artist: hydratedArtist,
-    topSongs: Array.from(topMap.values()).slice(0, 25),
+    topSongs: Array.from(topMap.values()).slice(0, 20),
     albums: albums.slice(0, 18),
-    playlists,
+    playlists: cleanPlaylists,
   };
 }

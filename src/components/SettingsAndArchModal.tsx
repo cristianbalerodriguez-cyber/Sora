@@ -18,12 +18,13 @@ import {
   UserCircle2,
 } from 'lucide-react';
 import { ACCENT_COLORS, FLUTTER_ARCHITECTURE_DOCS } from '../data/catalog';
-import { AVATAR_SKINS, PLAY_BUTTON_SKINS } from '../data/skins';
+import { AVATAR_SKINS, PLAY_BUTTON_SKINS, VISUALIZER_BAR_SKINS } from '../data/skins';
 import { AppSettings } from '../types/media';
 import { usePWAInstall } from '../hooks/usePWAInstall';
 import { PermissionState, isNativeAndroid, requestBatteryOptimizationExemption } from '../services/nativeAndroid';
 import { CustomAvatar } from './CustomAvatar';
 import { GlowingPlayButton } from './GlowingPlayButton';
+import { MusicReactiveBar } from './MusicReactiveBar';
 import { HOME_BG_PRESETS } from './HomeView';
 
 interface SettingsAndArchModalProps {
@@ -482,6 +483,43 @@ export const SettingsAndArchModal: React.FC<SettingsAndArchModalProps> = ({
 
                 <div className="space-y-3">
                   <div>
+                    <p className="text-xs font-semibold text-amber-300 mb-2 flex items-center gap-1.5">
+                      <Sparkles className="w-3.5 h-3.5" />
+                      <span>Especiales con animación</span>
+                    </p>
+                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
+                      {PLAY_BUTTON_SKINS.filter((s) => s.category === 'special').map((sk) => {
+                        const active = settings.playButtonSkinId === sk.id;
+                        return (
+                          <button
+                            key={sk.id}
+                            type="button"
+                            onClick={() =>
+                              onChangeSettings({
+                                ...settings,
+                                playButtonSkinId: sk.id,
+                                accentColor: sk.accentHex,
+                              })
+                            }
+                            className={`flex flex-col items-center gap-2.5 p-3.5 rounded-xl border transition-all overflow-hidden ${
+                              active
+                                ? 'border-amber-300 bg-amber-300/10'
+                                : 'border-white/10 bg-[#181818] hover:border-amber-300/45'
+                            }`}
+                          >
+                            <div className="py-1">
+                              <GlowingPlayButton skinId={sk.id} size="sm" asBadge />
+                            </div>
+                            <span className="text-[11px] font-bold text-white truncate w-full text-center">
+                              {sk.name}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div>
                     <p className="text-xs font-semibold text-zinc-300 mb-2">Colores que brillan y con animación</p>
                     <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
                       {PLAY_BUTTON_SKINS.filter((s) => s.category === 'glow').map((sk) => {
@@ -540,6 +578,108 @@ export const SettingsAndArchModal: React.FC<SettingsAndArchModalProps> = ({
                               style={{ background: sk.background }}
                             />
                             <span>{sk.name}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* Music-Reactive Tone Bar Skin Picker */}
+              <div className="p-4 rounded-2xl bg-[#121212] border border-white/10 space-y-4">
+                <div>
+                  <h3 className="text-sm font-bold text-white flex items-center gap-1.5">
+                    <Sparkles className="w-4 h-4 text-[var(--sonora-accent)] shrink-0" />
+                    <span>Barra que sigue el tono de la música</span>
+                  </h3>
+                  <p className="text-xs text-zinc-400 mt-0.5">
+                    Elige el estilo y las animaciones de la barra en vivo del reproductor y del ecualizador.
+                  </p>
+                </div>
+
+                <div className="rounded-xl bg-[#0B0B0D] border border-white/10 p-3">
+                  <MusicReactiveBar
+                    skinId={settings.visualizerBarSkinId}
+                    enabled={true}
+                    forceAnimate={true}
+                    height={48}
+                    compact
+                  />
+                </div>
+
+                <div className="space-y-3">
+                  <div>
+                    <p className="text-xs font-semibold text-amber-300 mb-2 flex items-center gap-1.5">
+                      <Sparkles className="w-3.5 h-3.5" />
+                      <span>Especiales con animación</span>
+                    </p>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      {VISUALIZER_BAR_SKINS.filter((s) => s.category === 'special').map((sk) => {
+                        const active = (settings.visualizerBarSkinId || 'accent-bars') === sk.id;
+                        return (
+                          <button
+                            key={sk.id}
+                            type="button"
+                            onClick={() =>
+                              onChangeSettings({
+                                ...settings,
+                                visualizerBarSkinId: sk.id,
+                              })
+                            }
+                            className={`text-left p-3 rounded-xl border transition-all space-y-2 ${
+                              active
+                                ? 'border-amber-300 bg-amber-300/10'
+                                : 'border-white/10 bg-[#181818] hover:border-amber-300/45'
+                            }`}
+                          >
+                            <div className="rounded-lg bg-black/50 px-2 py-1.5">
+                              <MusicReactiveBar
+                                skinId={sk.id}
+                                enabled={true}
+                                forceAnimate={true}
+                                height={26}
+                                compact
+                              />
+                            </div>
+                            <div>
+                              <p className="text-xs font-bold text-white">{sk.name}</p>
+                              <p className="text-[11px] text-zinc-400">{sk.description}</p>
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div>
+                    <p className="text-xs font-semibold text-zinc-300 mb-2">Estilos clásicos y degradados</p>
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                      {VISUALIZER_BAR_SKINS.filter((s) => s.category === 'classic').map((sk) => {
+                        const active = (settings.visualizerBarSkinId || 'accent-bars') === sk.id;
+                        return (
+                          <button
+                            key={sk.id}
+                            type="button"
+                            onClick={() =>
+                              onChangeSettings({
+                                ...settings,
+                                visualizerBarSkinId: sk.id,
+                              })
+                            }
+                            className={`flex flex-col items-start gap-1.5 p-2.5 rounded-xl border transition-all ${
+                              active
+                                ? 'border-white bg-white/10'
+                                : 'border-white/10 bg-[#181818] hover:border-white/25'
+                            }`}
+                          >
+                            <span
+                              className="w-full h-2.5 rounded-full"
+                              style={{ background: sk.cssGradient }}
+                            />
+                            <span className="text-[11px] font-bold text-white truncate w-full text-left">
+                              {sk.name}
+                            </span>
                           </button>
                         );
                       })}

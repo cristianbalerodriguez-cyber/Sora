@@ -325,14 +325,6 @@ export const DownloadsView: React.FC<DownloadsViewProps> = ({
         )}
         <button
           type="button"
-          onClick={() => onOpenDownloadSheet(track)}
-          aria-label="Exportar copia"
-          className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg text-zinc-300 hover:text-white hover:bg-white/10"
-        >
-          <Download className="w-4 h-4" />
-        </button>
-        <button
-          type="button"
           onClick={() => onDeleteOfflineTrack(track.id)}
           aria-label={`Eliminar ${track.title} de descargas`}
           title="Eliminar descarga"
@@ -397,14 +389,6 @@ export const DownloadsView: React.FC<DownloadsViewProps> = ({
             <Video className="w-4 h-4" />
           </button>
         )}
-        <a
-          href={`/api/vault/file/${encodeURIComponent(entry.filename)}?download=1`}
-          download={entry.filename}
-          aria-label="Guardar archivo"
-          className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg text-zinc-300 hover:text-white hover:bg-white/10"
-        >
-          <Download className="w-4 h-4" />
-        </a>
         <button
           type="button"
           onClick={() => onDeleteVaultEntry(entry.id)}

@@ -1,6 +1,24 @@
 {
   "version": 1,
   "app": "Sonora",
-  "updatedAt": 1797575637763,
-  "items": []
+  "updatedAt": 1797776325793,
+  "items": [
+    {
+      "id": "track-1797776319351-audio",
+      "title": "Sometimes",
+      "artist": "Tiago",
+      "album": "Sonora",
+      "coverUrl": "",
+      "duration": 178,
+      "hasVideo": false,
+      "format": "MP3",
+      "quality": "320 kbps",
+      "filename": "track-1797776319351_audio_sometimes.mp3",
+      "mimeType": "audio/mpeg",
+      "sizeBytes": 7124313,
+      "sourceApp": "Sonora",
+      "isFullTrack": true,
+      "addedAt": 1797776325793
+    }
+  ]
 }

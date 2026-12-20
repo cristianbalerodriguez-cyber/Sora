@@ -84,10 +84,11 @@ export const FormatQualitySheet: React.FC<FormatQualitySheetProps> = ({ item, on
         sourceUrl: item.url,
         mode,
         expectedDuration: item.expectedDuration,
+        allowAnyFallback: false,
       })
         .then((data) => {
           if (cancelled) return;
-          if (data.url && data.isFullTrack && !isPreviewUrl(data.url)) {
+          if (data.url) {
             if (mode === 'video') setYtDirectVideo(data.url);
             else setYtDirectAudio(data.url);
             setYtDirectUa(data.userAgent);
@@ -104,7 +105,11 @@ export const FormatQualitySheet: React.FC<FormatQualitySheetProps> = ({ item, on
             if (alts.length > 0) {
               setSelectedAltId(alts[0].id);
             } else {
-              setYtNote('Solo mostramos canciones originales completas. No se encontró versión completa para este título todavía; prueba buscar otro resultado o pegar un enlace directo.');
+              setYtNote(
+                item.youtubeId
+                  ? 'Esta canción solo está en YouTube y la vista previa web está bloqueada por YouTube. Para descargarla exacta, ábrela desde el APK Sonora v1.1.5 en tu teléfono.'
+                  : 'Solo mostramos canciones originales completas. No se encontró versión completa para este título todavía; prueba buscar otro resultado o pegar un enlace directo.'
+              );
             }
           }
         })
@@ -125,10 +130,11 @@ export const FormatQualitySheet: React.FC<FormatQualitySheetProps> = ({ item, on
   if (!item) return null;
 
   const selectedAlt = alternatives.find((a) => a.id === selectedAltId) || null;
+  const ytFallbackUrl = item.youtubeId ? `https://www.youtube.com/watch?v=${item.youtubeId}` : '';
   const effectiveUrl =
     mode === 'video'
-      ? ytDirectVideo || ytDirectAudio || selectedAlt?.videoStreamUrl || selectedAlt?.audioStreamUrl || item.url
-      : ytDirectAudio || selectedAlt?.audioStreamUrl || selectedAlt?.videoStreamUrl || item.url;
+      ? ytDirectVideo || ytDirectAudio || selectedAlt?.videoStreamUrl || selectedAlt?.audioStreamUrl || item.url || ytFallbackUrl
+      : ytDirectAudio || selectedAlt?.audioStreamUrl || selectedAlt?.videoStreamUrl || item.url || ytFallbackUrl;
 
   const canStart = Boolean(effectiveUrl) && !resolvingYt;
 
